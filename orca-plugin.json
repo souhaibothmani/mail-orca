@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "mail-orca",
   "name": "Mail",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Gmail and Outlook in the Orca sidebar: all inboxes in one list or one at a time; read, archive, reply, draft.",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.274"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -15,7 +15,11 @@
       {
         "id": "mail-orca",
         "title": "Mail",
-        "icon": "folder",
+        "icon": {
+          "path": "m 22 7 -8.991 5.727 a 2 2 0 0 1 -2.009 0 L 2 7 M 4 4 h 16 a 2 2 0 0 1 2 2 v 12 a 2 2 0 0 1 -2 2 h -16 a 2 2 0 0 1 -2 -2 v -12 a 2 2 0 0 1 2 -2 Z",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
         "entry": "panel/index.html"
       }
     ]
