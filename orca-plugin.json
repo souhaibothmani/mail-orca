@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mail-orca",
   "name": "Mail",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Gmail and Outlook in the Orca sidebar: all inboxes in one list or one at a time; read, archive, reply, draft.",
   "engines": {
     "orca": ">=1.4.248"
@@ -15,7 +15,7 @@
       {
         "id": "mail-orca",
         "title": "Mail",
-        "icon": "file-text",
+        "icon": "folder",
         "entry": "panel/index.html"
       }
     ]
