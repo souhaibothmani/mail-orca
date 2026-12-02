@@ -125,3 +125,76 @@ test('Gmail payload: HTML over text, files listed, snippet unescaped', () => {
   assert.deepEqual(body.files, [{ name: 'offer.pdf', size: 2048 }])
   assert.equal(unescapeSnippet('Tom &amp; Jerry &#39;hi&#39; &lt;3 &#8364;'), "Tom & Jerry 'hi' <3 €")
 })
+
+test('a raw message: nested multipart, base64 and quoted-printable bodies, charsets, files', () => {
+  const html = Buffer.from('<p>Ciao <b>Élise</b></p>').toString('base64')
+  const raw = [
+    'From: =?UTF-8?B?w4lsaXNl?= <e@x.fr>',
+    'To: Me <me@outlook.com>, Bob <bob@b.io>',
+    'Subject: =?UTF-8?Q?R=C3=A9union?=',
+    'Message-ID: <m1@x.fr>',
+    'Content-Type: multipart/mixed; boundary="outer"',
+    '',
+    'preamble',
+    '--outer',
+    'Content-Type: multipart/alternative;',
+    ' boundary=inner',
+    '',
+    '--inner',
+    'Content-Type: text/plain; charset=iso-8859-1',
+    'Content-Transfer-Encoding: quoted-printable',
+    '',
+    'Caf=E9 cr=E8me, soft=',
+    ' break',
+    '--inner',
+    'Content-Type: text/html; charset=utf-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    html,
+    '--inner--',
+    '--outer',
+    'Content-Type: application/pdf; name="x.pdf"',
+    "Content-Disposition: attachment; filename*=utf-8''offerta%20%C3%A9.pdf",
+    'Content-Transfer-Encoding: base64',
+    '',
+    Buffer.from('12345').toString('base64'),
+    '--outer',
+    'Content-Type: message/rfc822',
+    '',
+    'Subject: forwarded',
+    '',
+    'old',
+    '--outer--',
+    'epilogue'
+  ].join('\r\n')
+  const p = M.parseMessage(raw)
+  assert.equal(p.headers['message-id'], '<m1@x.fr>')
+  assert.equal(M.decodeHeader(p.headers.subject), 'Réunion')
+  assert.deepEqual(M.parseAddresses(p.headers.from), [{ name: 'Élise', email: 'e@x.fr' }])
+  assert.equal(p.text, 'Café crème, soft break')
+  assert.equal(p.html, '<p>Ciao <b>Élise</b></p>')
+  assert.deepEqual(p.files, [
+    { name: 'offerta é.pdf', size: 5 },
+    { name: 'message.eml', size: 'Subject: forwarded\r\n\r\nold'.length }
+  ])
+})
+
+test('a raw message: a plain one, 8bit text already decoded, LF line ends', () => {
+  const p = M.parseMessage('From: a@b.c\nSubject: Hi\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 8bit\n\nàèì\nbye\n')
+  assert.equal(p.text, 'àèì\nbye\n')
+  assert.equal(p.html, null)
+  assert.deepEqual(p.files, [])
+  assert.equal(M.headerParam('text/plain; charset="UTF-8"; format=flowed', 'charset'), 'UTF-8')
+  assert.equal(M.headerParam('attachment; filename=a.txt', 'filename'), 'a.txt')
+})
+
+test('a raw message: a cut multipart keeps its last part; a part may have no headers; latin QP', () => {
+  const cut = M.parseMessage('Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nplain\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>h</p>\r\n')
+  assert.equal(cut.text, 'plain')
+  assert.equal(cut.html, '<p>h</p>')
+  const bare = M.parseMessage('Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\n\r\nhello\r\n--b--')
+  assert.equal(bare.text, 'hello')
+  // Mail gives the source as text: an è already there in a latin-1 QP part stays è.
+  const latin = M.parseMessage('Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\ncaffè =E8')
+  assert.equal(latin.text, 'caffè è')
+})

@@ -1,0 +1,280 @@
+// Apple Mail on this Mac, as a mailbox: Mail keeps the sign-in (for Outlook.com too, with Apple's own
+// Microsoft approval), and the worker drives it with JavaScript for Automation through `osascript`.
+// Each action is one small script; it gets its input as JSON in argv and answers JSON.
+import { decodeHeader, htmlToText, parseAddresses, parseMessage, quote } from './mime'
+import { fail } from './oauth'
+import type { MailApi } from './providers'
+import type { MailFull, MailSummary, Person } from './protocol'
+
+/** Runs one JXA script with a JSON input and answers its JSON output. Swapped in tests. */
+export type Runner = (script: string, input: unknown) => Promise<unknown>
+
+const PAGE_SIZE = 25
+
+/** Shared by every script: the account by its name in Mail, and its Inbox and Archive. */
+const COMMON = `
+const Mail = Application('Mail')
+function account(name) {
+  const found = Mail.accounts.whose({ name: name })()
+  if (!found.length) throw new Error('NO_ACCOUNT')
+  return found[0]
+}
+function box(acc, re) {
+  const all = acc.mailboxes()
+  for (const b of all) if (re.test(b.name())) return b
+  return null
+}
+function inbox(acc) {
+  const b = box(acc, /^inbox$/i)
+  if (!b) throw new Error('NO_INBOX')
+  return b
+}
+function message(acc, id) {
+  const b = inbox(acc)
+  const m = b.messages.byId(Number(id))
+  try { m.id() } catch (e) { throw new Error('NO_MESSAGE') }
+  return m
+}
+`
+
+const wrap = (body: string) => `${COMMON}
+function run(argv) {
+  const input = JSON.parse(argv[0])
+  ${body}
+}`
+
+export const SCRIPTS = {
+  /** Mail's accounts: name and addresses, to pick one in the panel. */
+  accounts: wrap(`
+  return JSON.stringify(Mail.accounts().map((a) => ({ name: a.name(), emails: a.emailAddresses(), enabled: a.enabled() })))`),
+
+  /**
+   * A page of the Inbox, newest first. Ids, dates and read state come in three calls for the whole
+   * Inbox; subject and sender per row; the first words of the text only for rows not known yet.
+   */
+  list: wrap(`
+  const b = inbox(account(input.account))
+  const ids = b.messages.id()
+  const dates = b.messages.dateReceived()
+  const reads = b.messages.readStatus()
+  const order = ids.map((id, i) => [id, dates[i] ? dates[i].getTime() : 0, reads[i]]).sort((x, y) => y[1] - x[1])
+  const page = order.slice(input.offset, input.offset + input.size)
+  const known = new Set(input.known)
+  const mails = page.map(([id, at, read]) => {
+    const m = b.messages.byId(id)
+    let snippet = null
+    if (!known.has(String(id))) {
+      try { snippet = (m.content() || '').replace(/\\s+/g, ' ').trim().slice(0, 200) } catch (e) { snippet = '' }
+    }
+    return { id: String(id), at: at, read: read, subject: m.subject() || '', sender: m.sender() || '', snippet: snippet }
+  })
+  const end = input.offset + input.size
+  return JSON.stringify({ mails: mails, next: end < order.length ? String(end) : null, unread: b.unreadCount() })`),
+
+  /** One message: its raw source, parsed in the worker. */
+  get: wrap(`
+  const m = message(account(input.account), input.id)
+  return JSON.stringify({ source: m.source(), read: m.readStatus(), at: m.dateReceived() ? m.dateReceived().getTime() : 0 })`),
+
+  setRead: wrap(`
+  message(account(input.account), input.id).readStatus = input.read
+  return 'true'`),
+
+  /** To the account's Archive folder, as Mail's Archive button does. */
+  archive: wrap(`
+  const acc = account(input.account)
+  const target = box(acc, /^archiv(e|io|es)?$/i)
+  if (!target) throw new Error('NO_ARCHIVE')
+  Mail.move(message(acc, input.id), { to: target })
+  return 'true'`),
+
+  /**
+   * Sends or saves a draft. A reply starts from Mail's own reply (it threads and quotes); its To
+   * and Cc are set to what the panel had. The sender picks the account Mail sends from.
+   */
+  send: wrap(`
+  const acc = account(input.account)
+  let msg
+  // Addresses already on the message: if Mail will not clear its own, ours are not added twice.
+  const addresses = (list) => { try { return list().map((r) => String(r.address() || '').toLowerCase()) } catch (e) { return [] } }
+  let keepTo = []
+  let keepCc = []
+  if (input.replyId) {
+    const orig = message(acc, input.replyId)
+    msg = orig.reply({ openingWindow: false, replyToAll: !!input.all })
+    // The worker sends the whole text, quote included: Mail's own quote is empty without a window.
+    msg.content = input.text
+    // At most as many tries as there are recipients: a delete that does nothing cannot loop.
+    try {
+      for (let n = msg.toRecipients.length; n > 0 && msg.toRecipients.length; n--) Mail.delete(msg.toRecipients[0])
+      for (let n = msg.ccRecipients.length; n > 0 && msg.ccRecipients.length; n--) Mail.delete(msg.ccRecipients[0])
+    } catch (e) {}
+    keepTo = addresses(msg.toRecipients)
+    keepCc = addresses(msg.ccRecipients)
+  } else {
+    msg = Mail.OutgoingMessage({ subject: input.subject, content: input.text, visible: false })
+    Mail.outgoingMessages.push(msg)
+  }
+  msg.subject = input.subject
+  msg.sender = input.from
+  for (const p of input.to) if (!keepTo.includes(p.email.toLowerCase())) msg.toRecipients.push(Mail.ToRecipient({ address: p.email, name: p.name || '' }))
+  for (const p of input.cc) if (!keepCc.includes(p.email.toLowerCase())) msg.ccRecipients.push(Mail.CcRecipient({ address: p.email, name: p.name || '' }))
+  if (input.draft) {
+    msg.save()
+    // Saved already; a message with no window may refuse to close, which is fine.
+    try { msg.close() } catch (e) {}
+  } else msg.send()
+  return 'true'`)
+}
+
+/** What Mail's errors mean for the person. */
+export function explain(error: Error & { code?: string }): Error {
+  const m = String(error.message)
+  if (error.code === 'not_mac') return error
+  if (/-1743|not authori[sz]ed|Not allowed/i.test(m))
+    return fail('not_permitted', 'Orca may not control Mail yet. Allow it in System Settings → Privacy & Security → Automation → Orca → Mail.')
+  if (/NO_ACCOUNT/.test(m)) return fail('not_permitted', 'Apple Mail has no account with this name any more. Remove the mailbox and add it again.')
+  if (/NO_INBOX/.test(m)) return fail('action_failed', 'Apple Mail shows no Inbox for this account yet. Open Mail once and let it sync.')
+  if (/NO_MESSAGE/.test(m)) return fail('conflict', 'This mail is no longer there.', 404)
+  if (/NO_ARCHIVE/.test(m)) return fail('action_failed', 'This account has no Archive folder in Apple Mail.')
+  if (/-1712|timed out/i.test(m)) return fail('unavailable', 'Apple Mail did not answer in time. Try again in a moment.')
+  if (/TOO_BIG/.test(m)) return fail('action_failed', 'This mail is too big to open here. Open it in Apple Mail.')
+  return fail('action_failed', `Apple Mail: ${m.replace(/^.*execution error:\s*/i, '').slice(0, 300)}`)
+}
+
+/**
+ * The runner on a real Mac: `osascript -l JavaScript`, one at a time (Mail answers Apple events
+ * one by one anyway, and a queue keeps a slow list from piling up).
+ */
+export function osascriptRunner(log: (m: string) => void): Runner {
+  let queue: Promise<unknown> = Promise.resolve()
+  return (script, input) => {
+    const run = queue.then(async () => {
+      if (process.platform !== 'darwin') throw Object.assign(new Error('Apple Mail works only when Orca runs on a Mac.'), { code: 'not_mac' })
+      const { execFile } = await import('node:child_process')
+      return new Promise<unknown>((resolve, reject) => {
+        execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, JSON.stringify(input)], { timeout: 60_000, maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
+          if (err) {
+            // err.message holds the whole command line, script included: never show it.
+            const why = err.killed || err.signal ? 'timed out' : /maxBuffer/i.test(err.message) ? 'TOO_BIG' : String(stderr || 'osascript failed')
+            log(`osascript: ${why.slice(0, 300)}`)
+            reject(new Error(why))
+            return
+          }
+          try {
+            resolve(JSON.parse(String(stdout)))
+          } catch {
+            reject(new Error(`unreadable answer: ${String(stdout).slice(0, 200)}`))
+          }
+        })
+      })
+    })
+    queue = run.catch(() => undefined)
+    return run
+  }
+}
+
+export type MailAccountInfo = { name: string; emails: string[]; enabled: boolean }
+
+export async function listMailAccounts(runner: Runner): Promise<MailAccountInfo[]> {
+  try {
+    return (await runner(SCRIPTS.accounts, {})) as MailAccountInfo[]
+  } catch (e) {
+    throw explain(e as Error)
+  }
+}
+
+type Row = { id: string; at: number; read: boolean; subject: string; sender: string; snippet: string | null }
+
+/** One Apple Mail account as a mailbox. `account` is its name in Mail; `me` its address. */
+export function appleMail(accountId: string, account: string, me: Person, runner: Runner): MailApi {
+  let lastUnread: number | null = null
+  /** The list call on its way: the unread count it brings is ready only when it ends. */
+  let listing: Promise<unknown> | null = null
+  const call = async <T>(script: string, input: object): Promise<T> => {
+    try {
+      return (await runner(script, { account, ...input })) as T
+    } catch (e) {
+      throw explain(e as Error)
+    }
+  }
+  return {
+    async list(cursor, known) {
+      const offset = cursor ? Number(cursor) || 0 : 0
+      const asked = call<{ mails: Row[]; next: string | null; unread: number }>(SCRIPTS.list, {
+        offset,
+        size: PAGE_SIZE,
+        known: [...known.keys()]
+      })
+      listing = asked
+      const page = await asked
+      const mails: MailSummary[] = page.mails.map((r) => {
+        const k = known.get(r.id)
+        return {
+          accountId,
+          id: r.id,
+          threadId: r.id,
+          from: parseAddresses(r.sender)[0] ?? { name: '', email: '' },
+          subject: decodeHeader(r.subject),
+          snippet: r.snippet ?? k?.snippet ?? '',
+          date: r.at,
+          unread: !r.read,
+          attachments: k?.attachments ?? false
+        }
+      })
+      lastUnread = page.unread
+      return { mails, next: page.next }
+    },
+    // The list call counts them; no second trip to Mail. The worker asks both at once: wait for it.
+    async unread() {
+      await listing?.catch(() => undefined)
+      return lastUnread
+    },
+    async get(id) {
+      const r = await call<{ source: string; read: boolean; at: number }>(SCRIPTS.get, { id })
+      const p = parseMessage(r.source)
+      const h = p.headers
+      const from = parseAddresses(h.from)[0] ?? { name: '', email: '' }
+      const full: MailFull = {
+        accountId,
+        id,
+        threadId: id,
+        from,
+        subject: decodeHeader(h.subject ?? ''),
+        snippet: '',
+        date: Date.parse(h.date ?? '') || r.at,
+        unread: !r.read,
+        attachments: p.files.length > 0,
+        to: parseAddresses(h.to),
+        cc: parseAddresses(h.cc),
+        replyTo: parseAddresses(h['reply-to']),
+        html: p.html,
+        text: p.html === null ? (p.text ?? '') : p.text,
+        messageId: h['message-id'] ?? null,
+        references: h.references ?? null,
+        files: p.files
+      }
+      return full
+    },
+    setRead: (id, read) => call(SCRIPTS.setRead, { id, read }).then(() => undefined),
+    archive: (id) => call(SCRIPTS.archive, { id }).then(() => undefined),
+    async send(mail, draft) {
+      const from = me.name ? `${me.name} <${me.email}>` : me.email
+      const original = mail.reply?.mail
+      // The quote is written here, as for Gmail; Mail's reply keeps the thread headers.
+      const text = original ? `${mail.text}\n\n${quote(original, original.text ?? htmlToText(original.html ?? ''))}` : mail.text
+      await call(SCRIPTS.send, {
+        from,
+        to: mail.to,
+        cc: mail.cc,
+        subject: mail.subject,
+        text,
+        draft,
+        replyId: mail.reply?.mail.id ?? null,
+        all: mail.reply?.all ?? false
+      })
+    },
+    // Mail's own search over AppleScript is slow; the people already seen are enough here.
+    searchPeople: async () => []
+  }
+}

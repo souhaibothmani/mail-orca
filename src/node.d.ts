@@ -30,3 +30,14 @@ declare module 'node:http' {
   }
   export function createServer(handler: (req: IncomingMessage, res: ServerResponse) => void): Server
 }
+
+declare module 'node:child_process' {
+  export function execFile(
+    file: string,
+    args: string[],
+    options: { timeout?: number; maxBuffer?: number },
+    done: (error: (Error & { code?: number | string; killed?: boolean; signal?: string | null }) | null, stdout: string, stderr: string) => void
+  ): unknown
+}
+
+declare const process: { platform: string }

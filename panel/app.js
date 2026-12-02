@@ -110,6 +110,8 @@ const S = {
   /** The login app form: null when closed; `id` when it edits one. */
   appForm: null,
   appRemoveArmed: null,
+  /** Apple Mail's accounts, once asked: null = not asked; { loading } while asking. */
+  apple: null,
   /** The mailbox whose colour palette is open. */
   colorMenu: null,
   /** Suggestions under To or Cc: { key, items, index } */
@@ -350,6 +352,71 @@ async function removeApp(id) {
   S.appRemoveArmed = null
   if (answer) S.state = answer
   render()
+}
+
+async function listAppleMail() {
+  S.apple = { loading: true, accounts: [] }
+  render()
+  const answer = await run(() => request('applemail.accounts'))
+  S.apple = answer ? { loading: false, accounts: answer.accounts } : null
+  render()
+}
+
+async function addAppleMail(name, email) {
+  const answer = await run(() => request('applemail.add', { name, email }))
+  if (!answer) return
+  S.state = answer
+  S.apple = null
+  notify(`${email} added from Apple Mail`)
+}
+
+/** Apple Mail on this Mac: its accounts, each address one click to add. */
+function appleSection() {
+  const have = new Set(accounts().map((a) => a.id))
+  const ap = S.apple
+  return [
+    h('h2', { class: 'sec' }, 'Apple Mail on this Mac'),
+    h(
+      'p',
+      { class: 'hint' },
+      'For a mailbox already in Apple Mail (Outlook.com included): no login app needed. Mail keeps the sign-in; Orca asks once to control it.'
+    ),
+    !ap
+      ? h(
+          'div',
+          { class: 'row-btns' },
+          h('button', { class: 'btn ghost', disabled: busy(), onclick: listAppleMail }, 'Add from Apple Mail')
+        )
+      : ap.loading
+        ? h('div', { class: 'hint' }, 'Asking Apple Mail…')
+        : ap.accounts.length === 0
+          ? h('div', { class: 'hint' }, 'Apple Mail has no accounts. Add yours in Mail → Settings → Accounts, then try again.')
+          : ap.accounts.map((acc) =>
+              h(
+                'div',
+                { class: 'app', key: `am-${acc.name}` },
+                h(
+                  'div',
+                  { class: 'text' },
+                  h('div', { class: 'label' }, acc.name),
+                  h('div', { class: 'sub' }, acc.enabled ? acc.emails.join(', ') : 'turned off in Apple Mail')
+                ),
+                h(
+                  'div',
+                  { class: 'app-btns' },
+                  acc.emails.map((email) =>
+                    have.has(`applemail:${email.toLowerCase()}`)
+                      ? h('span', { class: 'hint' }, `${email} added`)
+                      : h(
+                          'button',
+                          { class: 'btn primary', disabled: busy() || !acc.enabled, onclick: () => addAppleMail(acc.name, email) },
+                          `Add ${email}`
+                        )
+                  )
+                )
+              )
+            )
+  ]
 }
 
 const newAppForm = (provider = 'gmail') => ({ provider, label: '', clientId: '', clientSecret: '' })
@@ -1074,7 +1141,11 @@ function accountsScreen() {
             'div',
             { class: 'text' },
             h('div', { class: 'label' }, a.email),
-            h('div', { class: 'sub' }, [...new Set([providerName(a.provider), appOfAccount(a)?.label, a.name])].filter(Boolean).join(' · '))
+            h(
+              'div',
+              { class: 'sub' },
+              [...new Set([providerName(a.provider), appOfAccount(a)?.label ?? a.mailAccount, a.name])].filter(Boolean).join(' · ')
+            )
           ),
           h('button', { class: 'btn ghost', onclick: () => ((S.removeArmed = a.id), render()) }, 'Remove')
         )
@@ -1118,14 +1189,9 @@ function accountsScreen() {
     ),
     h('h1', { class: 'flat' }, 'Mailboxes'),
     banners(),
-    rows.length
-      ? rows
-      : h(
-          'div',
-          { class: 'hint' },
-          apps.length ? 'No mailbox yet. Add one with a login app below.' : 'No mailbox yet. Add a login app first.'
-        ),
+    rows.length ? rows : h('div', { class: 'hint' }, 'No mailbox yet. Add one from Apple Mail, or with a login app below.'),
     flow,
+    appleSection(),
     h('h2', { class: 'sec' }, 'Login apps', h('span', { class: 'num' }, String(apps.length))),
     h('p', { class: 'hint' }, 'One Google app can sign in many Gmail mailboxes. Add another when a Google Workspace needs its own app.'),
     apps.map(appRow),

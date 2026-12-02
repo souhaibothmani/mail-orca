@@ -10,6 +10,10 @@ declare module 'orca' {
      * an empty client ID or secret keeps the old one.
      */
     'app.save': { input: AppInput; output: AccountsState }
+    /** Apple Mail's accounts on this Mac (Mail asks once for permission to be controlled). */
+    'applemail.accounts': { output: { accounts: AppleMailAccount[] } }
+    /** Adds one Apple Mail account, with the address it sends from. */
+    'applemail.add': { input: { name: string; email: string }; output: AccountsState }
     /** Removes a login app that no mailbox uses. */
     'app.remove': { input: { appId: string }; output: AccountsState }
     /**
@@ -52,7 +56,8 @@ declare module 'orca' {
   }
 }
 
-export type Provider = 'gmail' | 'outlook'
+/** applemail: an account of Apple Mail on the Mac that runs Orca, driven through Mail itself. */
+export type Provider = 'gmail' | 'outlook' | 'applemail'
 
 export type Account = {
   /** provider + ':' + email, e.g. gmail:me@gmail.com. */
@@ -65,12 +70,17 @@ export type Account = {
   storedIn: 'keychain' | 'storage'
   /** The colour you chose for its dot (#rrggbb); absent = the automatic one. */
   color?: string
+  /** Apple Mail only: the account's name in Mail. */
+  mailAccount?: string
 }
+
+/** An account of Apple Mail, to add as a mailbox. */
+export type AppleMailAccount = { name: string; emails: string[]; enabled: boolean }
 
 /** A login app as the panel sees it: never the secret. */
 export type LoginApp = {
   id: string
-  provider: Provider
+  provider: Exclude<Provider, 'applemail'>
   /** The name you gave it, e.g. "Personal" or "Acme Workspace". */
   label: string
   clientId: string
@@ -83,7 +93,7 @@ export type AccountsState = {
   apps: LoginApp[]
 }
 
-export type AppInput = { id?: string; provider: Provider; label: string; clientId: string; clientSecret?: string }
+export type AppInput = { id?: string; provider: Exclude<Provider, 'applemail'>; label: string; clientId: string; clientSecret?: string }
 
 export type Person = { name: string; email: string }
 

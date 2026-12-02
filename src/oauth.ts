@@ -4,6 +4,9 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { Provider } from './protocol'
 
+/** The providers that sign in with OAuth (Apple Mail keeps its own sign-in). */
+export type OAuthProvider = Exclude<Provider, 'applemail'>
+
 export type OAuthApp = { clientId: string; clientSecret?: string }
 
 export type Tokens = { access: string; refresh: string | null; expiresAt: number }
@@ -35,7 +38,7 @@ export const OUTLOOK_SCOPES = [
   'https://graph.microsoft.com/Mail.Send'
 ]
 
-const ENDPOINTS: Record<Provider, { auth: string; token: string; scopes: string[] }> = {
+const ENDPOINTS: Record<OAuthProvider, { auth: string; token: string; scopes: string[] }> = {
   gmail: {
     auth: 'https://accounts.google.com/o/oauth2/v2/auth',
     token: 'https://oauth2.googleapis.com/token',
@@ -53,7 +56,7 @@ const b64url = (buf: Buffer) => buf.toString('base64').replace(/\+/g, '-').repla
 
 export type Flow = {
   id: string
-  provider: Provider
+  provider: OAuthProvider
   verifier: string
   state: string
   redirectUri: string
@@ -64,7 +67,7 @@ export type Flow = {
  * The browser address for a sign-in. Google wants 127.0.0.1 with the port; Microsoft matches the
  * registered http://localhost on any port.
  */
-export function makeFlow(provider: Provider, app: OAuthApp, port: number): Flow {
+export function makeFlow(provider: OAuthProvider, app: OAuthApp, port: number): Flow {
   const verifier = b64url(randomBytes(32))
   const challenge = b64url(createHash('sha256').update(verifier).digest())
   const state = b64url(randomBytes(16))
@@ -106,7 +109,7 @@ export function codeFrom(flow: Flow, redirect: string): string {
   return code
 }
 
-async function tokenCall(provider: Provider, app: OAuthApp, body: Record<string, string>): Promise<Tokens & { idToken?: string }> {
+async function tokenCall(provider: OAuthProvider, app: OAuthApp, body: Record<string, string>): Promise<Tokens & { idToken?: string }> {
   const form = new URLSearchParams({ client_id: app.clientId, ...body })
   if (app.clientSecret) form.set('client_secret', app.clientSecret)
   let response: Response
@@ -145,7 +148,7 @@ export function exchange(flow: Flow, app: OAuthApp, code: string) {
   })
 }
 
-export function refresh(provider: Provider, app: OAuthApp, refreshToken: string) {
+export function refresh(provider: OAuthProvider, app: OAuthApp, refreshToken: string) {
   return tokenCall(provider, app, {
     grant_type: 'refresh_token',
     refresh_token: refreshToken,

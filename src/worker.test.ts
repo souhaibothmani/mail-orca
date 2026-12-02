@@ -518,3 +518,88 @@ test('a chosen mailbox colour is kept, survives a new sign-in, and goes with the
   assert.deepEqual(host.data().storage.colors, {})
   await worker.deactivate()
 })
+
+test('Apple Mail: pick an account, read the inbox, open, archive, reply, and explain refusals', async () => {
+  const { SCRIPTS } = await import('./applemail')
+  // Every script is valid JavaScript (Mail itself runs them only on a Mac).
+  for (const script of Object.values(SCRIPTS)) new Function(script)
+  const name = (script: string) => Object.entries(SCRIPTS).find(([, s]) => s === script)?.[0]
+  const runs: { script: string; input: Record<string, unknown> }[] = []
+  let refuse: string | null = null
+  const inbox = [
+    { id: '11', at: 3000, read: false, subject: 'Contratto', sender: 'Ivy Chen <ivy@north.test>', snippet: 'Ciao, ecco il contratto' },
+    { id: '10', at: 1000, read: true, subject: 'Old', sender: 'bob@b.io', snippet: 'old' }
+  ]
+  const raw = [
+    'From: Ivy Chen <ivy@north.test>',
+    'To: Me <me@outlook.com>',
+    'Subject: Contratto',
+    'Message-ID: <c1@north.test>',
+    'Content-Type: text/html; charset=utf-8',
+    '',
+    '<p>Ciao</p>'
+  ].join('\r\n')
+  main.useAppleMailRunner(async (script, input) => {
+    const i = input as Record<string, unknown>
+    runs.push({ script: name(script) ?? '?', input: i })
+    if (refuse) throw new Error(refuse)
+    switch (name(script)) {
+      case 'accounts':
+        return [{ name: 'Outlook', emails: ['me@outlook.com'], enabled: true }]
+      case 'list': {
+        const known = new Set(i.known as string[])
+        return { mails: inbox.map((m) => ({ ...m, snippet: known.has(m.id) ? null : m.snippet })), next: null, unread: inbox.filter((m) => !m.read).length }
+      }
+      case 'get':
+        if (i.id === '99') throw new Error('execution error: Error: NO_MESSAGE (-2700)')
+        return { source: raw, read: false, at: 3000 }
+      default:
+        return true
+    }
+  })
+  try {
+    const worker = await mountWorker(main, { host: mockHost() })
+    assert.deepEqual((await worker.request('applemail.accounts')).accounts, [{ name: 'Outlook', emails: ['me@outlook.com'], enabled: true }])
+    await assert.rejects(worker.request('applemail.add', { name: 'Outlook', email: 'other@x.io' }), /not an address of Outlook/)
+    const st = await worker.request('applemail.add', { name: 'Outlook', email: 'me@outlook.com' })
+    assert.deepEqual(st.accounts.map((a) => [a.id, a.provider, a.mailAccount]), [['applemail:me@outlook.com', 'applemail', 'Outlook']])
+
+    const data = await worker.request('inbox.load', { fresh: true })
+    const box = data.boxes[0]
+    assert.deepEqual(box.mails.map((m) => [m.id, m.from.email, m.unread, m.snippet]), [
+      ['11', 'ivy@north.test', true, 'Ciao, ecco il contratto'],
+      ['10', 'bob@b.io', false, 'old']
+    ])
+    assert.equal(box.unread, 1)
+    assert.deepEqual(runs.find((r) => r.script === 'list')?.input, { account: 'Outlook', offset: 0, size: 25, known: [] })
+    // A second reload passes the ids it knows: Mail skips their text, the kept snippet stays.
+    const again = await worker.request('inbox.load', { fresh: true })
+    assert.deepEqual(runs.filter((r) => r.script === 'list').at(-1)?.input.known, ['11', '10'])
+    assert.equal(again.boxes[0].mails[0].snippet, 'Ciao, ecco il contratto')
+
+    const opened = await worker.request('mail.open', { accountId: 'applemail:me@outlook.com', id: '11' })
+    assert.equal(opened.mail.html, '<p>Ciao</p>')
+    assert.equal(opened.mail.messageId, '<c1@north.test>')
+    await new Promise((r) => setTimeout(r, 0))
+    assert.deepEqual(runs.find((r) => r.script === 'setRead')?.input, { account: 'Outlook', id: '11', read: true })
+
+    await worker.request('mail.archive', { accountId: 'applemail:me@outlook.com', id: '10' })
+    assert.deepEqual(runs.at(-1), { script: 'archive', input: { account: 'Outlook', id: '10' } })
+
+    await worker.request('mail.send', { accountId: 'applemail:me@outlook.com', to: 'Ivy <ivy@north.test>', cc: '', subject: 'Re: Contratto', body: 'Firmato', draft: false, reply: { id: '11', all: false } })
+    const sent = runs.at(-1) as { script: string; input: Record<string, unknown> }
+    assert.equal(sent.script, 'send')
+    const { text, ...rest } = sent.input
+    assert.deepEqual(rest, { account: 'Outlook', from: 'me@outlook.com', to: [{ name: 'Ivy', email: 'ivy@north.test' }], cc: [], subject: 'Re: Contratto', draft: false, replyId: '11', all: false })
+    // The quote is written by the worker, as for Gmail: Mail's own is empty without a window.
+    assert.match(String(text), /^Firmato\n\nOn .+, Ivy Chen <ivy@north\.test> wrote:\n> Ciao$/)
+
+    // A mail gone in Mail leaves the rows; a refusal says where to allow Orca.
+    await assert.rejects(worker.request('mail.open', { accountId: 'applemail:me@outlook.com', id: '99' }), (e: unknown) => (e as { code?: string }).code === 'conflict')
+    refuse = 'execution error: Error: Not authorized to send Apple events to Mail. (-1743)'
+    await assert.rejects(worker.request('applemail.accounts'), /Privacy & Security → Automation/)
+    await worker.deactivate()
+  } finally {
+    main.useAppleMailRunner(null)
+  }
+})

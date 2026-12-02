@@ -202,3 +202,139 @@ export function htmlToText(html: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 }
+
+// ---------- reading a raw message (Apple Mail gives the source) ----------
+
+export type Parsed = {
+  /** Header names in lower case; the first of each. */
+  headers: Record<string, string>
+  html: string | null
+  text: string | null
+  files: { name: string; size: number }[]
+}
+
+/** Head and body of a message or part; folded header lines joined. */
+function splitPart(raw: string): { headers: Record<string, string>; body: string } {
+  // A part may start with its blank line: no headers, all body (RFC 2046).
+  if (/^\r?\n/.test(raw)) return { headers: {}, body: raw.replace(/^\r?\n/, '') }
+  const m = /\r?\n\r?\n/.exec(raw)
+  const head = m ? raw.slice(0, m.index) : raw
+  const body = m ? raw.slice(m.index + m[0].length) : ''
+  const headers: Record<string, string> = {}
+  for (const line of head.replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/)) {
+    const i = line.indexOf(':')
+    if (i <= 0) continue
+    const name = line.slice(0, i).trim().toLowerCase()
+    if (!(name in headers)) headers[name] = line.slice(i + 1).trim()
+  }
+  return { headers, body }
+}
+
+/** A parameter of a header value: boundary, charset, name, filename (also RFC 2231 `name*=`). */
+export function headerParam(value: string | undefined, name: string): string | null {
+  if (!value) return null
+  const ext = new RegExp(`(?:^|;)\\s*${name}\\*(?:0\\*)?=([^;]+)`, 'i').exec(value)
+  if (ext) {
+    const v = ext[1].trim().replace(/^"|"$/g, '')
+    const m = /^([^']*)'[^']*'(.*)$/.exec(v)
+    try {
+      return m ? new TextDecoder(m[1] || 'utf-8').decode(percentBytes(m[2])) : decodeURIComponent(v)
+    } catch {
+      return v
+    }
+  }
+  const plain = new RegExp(`(?:^|;)\\s*${name}=("([^"]*)"|[^;\\s]+)`, 'i').exec(value)
+  return plain ? (plain[2] ?? plain[1]) : null
+}
+
+function percentBytes(s: string): Uint8Array {
+  const out: number[] = []
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '%' && /^[0-9a-f]{2}$/i.test(s.slice(i + 1, i + 3))) {
+      out.push(parseInt(s.slice(i + 1, i + 3), 16))
+      i += 2
+    } else out.push(s.charCodeAt(i) & 0xff)
+  }
+  return new Uint8Array(out)
+}
+
+/**
+ * Quoted-printable to bytes. Characters above ASCII (the source was already text) go back as the
+ * part's charset would have them: one byte for a latin charset, UTF-8 otherwise.
+ */
+function qpBytes(s: string, charset: string | null): Uint8Array {
+  const oneByte = !!charset && /^(iso-8859-1|latin1|us-ascii|windows-1252|cp1252)$/i.test(charset)
+  const clean = s.replace(/=\r?\n/g, '')
+  const out: number[] = []
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i]
+    if (ch === '=' && /^[0-9a-f]{2}$/i.test(clean.slice(i + 1, i + 3))) {
+      out.push(parseInt(clean.slice(i + 1, i + 3), 16))
+      i += 2
+    } else {
+      const code = clean.codePointAt(i) ?? 0
+      if (code < 0x80 || (oneByte && code <= 0xff)) out.push(code)
+      else {
+        out.push(...Buffer.from(String.fromCodePoint(code)))
+        if (code > 0xffff) i++
+      }
+    }
+  }
+  return new Uint8Array(out)
+}
+
+function decodeText(bytes: Uint8Array, charset: string | null): string {
+  try {
+    return new TextDecoder(charset || 'utf-8').decode(bytes)
+  } catch {
+    return new TextDecoder('utf-8').decode(bytes)
+  }
+}
+
+/** A part's body as bytes (base64, quoted-printable) or as the text it already is (7bit, 8bit). */
+function partBody(body: string, encoding: string, charset: string | null): { bytes: Uint8Array | null; text: string } {
+  const e = encoding.toLowerCase()
+  if (e === 'base64') return { bytes: Buffer.from(body.replace(/[^A-Za-z0-9+/=]/g, ''), 'base64'), text: '' }
+  if (e === 'quoted-printable') return { bytes: qpBytes(body, charset), text: '' }
+  return { bytes: null, text: body }
+}
+
+/**
+ * A whole raw message: its headers, the best HTML and plain text bodies, and the attached files.
+ * Multipart is walked to any depth; an attached message (message/rfc822) is listed as a file.
+ */
+export function parseMessage(raw: string): Parsed {
+  const top = splitPart(raw)
+  const out: Parsed = { headers: top.headers, html: null, text: null, files: [] }
+  const walk = (part: { headers: Record<string, string>; body: string }, depth: number) => {
+    const ct = part.headers['content-type'] ?? 'text/plain'
+    const type = ct.split(';')[0].trim().toLowerCase()
+    if (type.startsWith('multipart/') && depth < 20) {
+      const boundary = headerParam(ct, 'boundary')
+      if (!boundary) return
+      const esc = boundary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const pieces = part.body.split(new RegExp(`^--${esc}(?:--)?[ \\t]*\\r?$`, 'm'))
+      // pieces[0] is the preamble; the last one is the epilogue only when the closing boundary is
+      // there (a cut message keeps its last part).
+      const closed = new RegExp(`^--${esc}--`, 'm').test(part.body)
+      // The line break before a boundary belongs to the boundary, not to the part.
+      for (const piece of pieces.slice(1, closed ? -1 : undefined)) walk(splitPart(piece.replace(/^\r?\n/, '').replace(/\r?\n$/, '')), depth + 1)
+      return
+    }
+    const disposition = part.headers['content-disposition'] ?? ''
+    const rawName = headerParam(disposition, 'filename') ?? headerParam(ct, 'name')
+    const body = partBody(part.body, part.headers['content-transfer-encoding'] ?? '7bit', headerParam(ct, 'charset'))
+    const size = body.bytes ? body.bytes.length : Buffer.byteLength(body.text)
+    const attached = /^\s*attachment/i.test(disposition) || type === 'message/rfc822'
+    if (rawName || attached) {
+      out.files.push({ name: rawName ? decodeHeader(rawName) : type === 'message/rfc822' ? 'message.eml' : 'file', size })
+      return
+    }
+    if (type !== 'text/html' && type !== 'text/plain') return
+    const text = body.bytes ? decodeText(body.bytes, headerParam(ct, 'charset')) : body.text
+    if (type === 'text/html' && out.html === null) out.html = text
+    if (type === 'text/plain' && out.text === null) out.text = text
+  }
+  walk(top, 0)
+  return out
+}

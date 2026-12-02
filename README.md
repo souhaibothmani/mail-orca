@@ -66,6 +66,23 @@ this client id (Admin console → Security → API controls → App access contr
    `User.Read`, `offline_access`.
 4. Copy the **Application (client) ID** from Overview. No secret is needed.
 
+### Apple Mail (any account already in Mail on this Mac, Outlook.com included)
+
+When you cannot make a login app (a personal Outlook.com with no Azure access, for example), add
+the account to Apple Mail on the Mac that runs Orca, then:
+
+1. **Mailboxes → Add from Apple Mail**. macOS asks once: "Orca wants to control Mail". Allow.
+   (Later: System Settings → Privacy & Security → Automation → Orca → Mail.)
+2. Click **Add** on the address. It joins All inboxes like the others.
+
+The plugin drives Mail with JavaScript for Automation (`osascript`): reading the Inbox, opening a
+mail (its raw source, parsed here), mark read or unread, archive (to the account's Archive folder),
+reply, reply all, new mail and drafts, all through Mail. Mail starts by itself when needed. It is
+slower than Gmail or Outlook (a reload takes a few seconds), works only when Orca runs on a Mac,
+and the To/Cc suggestions use the people already seen, not a search of the mailbox. Each reload
+starts Mail if it is closed. If macOS never asks for the Automation permission and Orca is not in
+that list, the Orca build itself does not allow controlling other apps: then this route is closed.
+
 ### In the panel
 
 1. **Mailboxes → + New login app**: pick Google or Microsoft, give it a name (for example
@@ -114,6 +131,8 @@ open the panel.
   Orca app runs (your desktop), not on an SSH host.
 - `src/oauth.ts`: PKCE sign-in and the one-shot local server for the browser's return.
 - `src/providers.ts`: Gmail API and Microsoft Graph behind one shape.
+- `src/applemail.ts`: Apple Mail through `osascript`, behind the same shape; `src/mime.ts` parses
+  the raw messages it gives.
 - `src/mime.ts`: addresses, encoded headers, the raw message Gmail sends, reply quoting.
 - `src/protocol.ts`: the request and event types both sides share.
 

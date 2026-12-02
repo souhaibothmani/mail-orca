@@ -4,10 +4,12 @@
 import { randomBytes } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refreshTokens } from './oauth'
-import type { Flow, Listener, OAuthApp, Tokens } from './oauth'
+import type { Flow, Listener, OAuthApp, OAuthProvider, Tokens } from './oauth'
 import { formatPerson, replyRecipients, replySubject, splitRecipients } from './mime'
 import { remember, score, suggest } from './people'
 import type { Index } from './people'
+import { appleMail, listMailAccounts, osascriptRunner } from './applemail'
+import type { Runner } from './applemail'
 import { call, gmail, outlook } from './providers'
 import type { MailApi } from './providers'
 import type {
@@ -46,7 +48,7 @@ const OLDER_KEPT_MS = 10 * 60_000
 
 type Fail = Error & { code?: string; status?: number }
 /** A login app as kept: the secret is not here, it is in the keychain. */
-type StoredApp = { id: string; provider: Provider; label: string; clientId: string }
+type StoredApp = { id: string; provider: OAuthProvider; label: string; clientId: string }
 
 function isInbox(value: unknown): value is InboxData {
   const d = value as InboxData | null
@@ -63,8 +65,15 @@ async function useKeychain(orca: OrcaWorkerApi): Promise<boolean> {
   }
 }
 
+/** Tests swap the osascript runner for a fake Apple Mail. */
+let testRunner: Runner | null = null
+export function useAppleMailRunner(runner: Runner | null): void {
+  testRunner = runner
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   const log = (m: string) => orca.log(m)
+  const runner: Runner = testRunner ?? osascriptRunner(log)
 
   // ---------- secrets, setup, accounts ----------
 
@@ -116,7 +125,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       if (old?.microsoftClientId) list.push({ id: 'microsoft-1', provider: 'outlook', label: 'Microsoft', clientId: old.microsoftClientId })
       // Mailboxes first: once APPS_KEY exists this step never runs again.
-      const tied = (await accounts()).map((a) => (a.appId ? a : { ...a, appId: a.provider === 'gmail' ? 'google-1' : 'microsoft-1' }))
+      // Apple Mail mailboxes have no login app (appId '').
+      const tied = (await accounts()).map((a) =>
+        a.appId || a.provider === 'applemail' ? a : { ...a, appId: a.provider === 'gmail' ? 'google-1' : 'microsoft-1' }
+      )
       await orca.storage.set(ACCOUNTS_KEY, tied as unknown as never)
       await orca.storage.set(APPS_KEY, list as unknown as never)
       if (old) {
@@ -225,13 +237,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     let pending = renewing.get(account.id)
     if (!pending) {
       pending = (async () => {
+        // Apple Mail keeps its own sign-in: no token here, ever.
+        if (account.provider === 'applemail') throw fail('action_failed', 'Apple Mail mailboxes have no token.')
+        const provider = account.provider
         const saved = await getSecret(tokenKey(account.id))
         if (!saved) throw fail('not_permitted', `${account.email}: sign in again.`)
         // Outside the try: a missing login app has its own message, not "access ended".
         const oauth = await appOf(account)
         let fresh: Tokens
         try {
-          fresh = await refreshTokens(account.provider, oauth, saved)
+          fresh = await refreshTokens(provider, oauth, saved)
         } catch (e) {
           if ((e as Fail).code === 'not_permitted') throw fail('not_permitted', `${account.email}: access ended. Remove it and add it again.`)
           throw e
@@ -258,6 +273,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     const me = { name: account.name, email: account.email }
+    if (account.provider === 'applemail') return appleMail(account.id, account.mailAccount ?? account.name, me, runner)
     return account.provider === 'gmail' ? gmail(account.id, me, http) : outlook(account.id, http)
   }
 
@@ -370,6 +386,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       return state()
     })
   )
+
+  orca.panels.handle('applemail.accounts', async () => ({ accounts: await listMailAccounts(runner) }))
+
+  orca.panels.handle('applemail.add', async ({ name, email }) => {
+    const found = (await listMailAccounts(runner)).find((a) => a.name === name)
+    if (!found) throw fail('conflict', 'Apple Mail has no account with this name any more.')
+    if (!found.emails.some((e) => e.toLowerCase() === email.toLowerCase())) throw fail('invalid_params', `${email} is not an address of ${name} in Apple Mail.`)
+    const id = `applemail:${email.toLowerCase()}`
+    const account: Account = { id, provider: 'applemail', appId: '', email, name: '', mailAccount: name, storedIn: 'storage' }
+    await withApps(async () => {
+      const list = (await accounts()).filter((a) => a.id !== id)
+      await orca.storage.set(ACCOUNTS_KEY, [...list, account] as unknown as never)
+    })
+    orca.panels.post('accounts.changed', { at: Date.now() })
+    log(`added ${id} (Apple Mail account "${name}")`)
+    refreshInbox().catch((e: Error) => log(`reload after adding Apple Mail: ${e.message}`))
+    return state()
+  })
 
   orca.panels.handle('app.remove', ({ appId }) =>
     withApps(async () => {

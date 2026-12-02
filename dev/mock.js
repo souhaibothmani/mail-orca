@@ -54,6 +54,8 @@ const answers = {
   'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
   'app.save': (p) => { window.__appSaved = p; return state },
   'app.remove': () => state,
+  'applemail.accounts': () => ({ accounts: [{ name: 'Outlook', emails: ['sam.rivers@example.net'], enabled: true }, { name: 'iCloud', emails: ['sam@example.icloud.test'], enabled: false }] }),
+  'applemail.add': (r) => { state.accounts.push({ id: 'applemail:' + r.email, provider: 'applemail', appId: '', email: r.email, name: '', mailAccount: r.name, storedIn: 'storage' }); return state },
   'people.suggest': (q) => {
     const all = [{ name: 'Nora Vale', email: 'nora@acme.test' }, { name: 'Nora Quist', email: 'n.quist@north.test' }, { name: '', email: 'noreen@studio.test' }]
     const hits = all.filter((p) => (p.name + ' ' + p.email).toLowerCase().includes(q.query.toLowerCase()))
