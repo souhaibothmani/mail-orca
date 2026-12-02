@@ -1,0 +1,171 @@
+// The body of a mail, made safe to show in the panel. The panel frame can reach the plugin's
+// worker (and so every mailbox), so nothing from a mail may run, navigate or cover the panel:
+// - HTML is rebuilt from an allowlist: plain HTML text and table elements only, no SVG or MathML,
+//   no event handlers, links only to http(s) and mailto, images only as data:image.
+// - It sits in a shadow root (its CSS stays inside) on a white sheet, inside a wrapper outside the
+//   shadow root that contains fixed and absolute elements, so even `:host { position: fixed
+//   !important }` stays in the box.
+// - Every click on a link is stopped; the panel opens http(s) in the browser itself.
+
+const HTML_NS = 'http://www.w3.org/1999/xhtml'
+
+/** Elements kept as they are. Anything else is unwrapped (its text stays) or dropped (below). */
+const KEEP = new Set(
+  (
+    'a abbr address b bdi bdo big blockquote br caption center cite code col colgroup dd del dfn div dl dt em ' +
+    'font h1 h2 h3 h4 h5 h6 hr i img ins kbd li mark ol p pre q s samp small span strike strong sub sup ' +
+    'table tbody td tfoot th thead tr tt u ul wbr'
+  ).split(' ')
+)
+
+/** Elements dropped with everything inside them. */
+const DROP = new Set(
+  (
+    'script style template noscript noembed noframes iframe frame frameset object embed applet svg math ' +
+    'head title meta link base form input button select textarea option map area audio video source track ' +
+    'canvas picture portal dialog slot'
+  ).split(' ')
+)
+
+/** Attributes kept on any kept element; `href` and `src` are checked on their own below. */
+const ATTRS = new Set(
+  (
+    'align valign width height bgcolor color face size border cellpadding cellspacing colspan rowspan ' +
+    'dir lang title alt style class start type'
+  ).split(' ')
+)
+
+/** The scheme a browser would see: it strips control characters and spaces first. */
+function scheme(url) {
+  const clean = String(url).replace(/[\u0000- \u007f]/g, '')
+  const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(clean)
+  return { clean, scheme: m ? m[1].toLowerCase() : '' }
+}
+
+/** A link target the panel will open, or null. */
+export function safeHref(url) {
+  const { clean, scheme: s } = scheme(url)
+  return s === 'http' || s === 'https' || s === 'mailto' ? clean : null
+}
+
+function safeImage(url) {
+  const { clean } = scheme(url)
+  return /^data:image\/(png|gif|jpe?g|webp|bmp);/i.test(clean) ? clean : null
+}
+
+/** Copies one node of the parsed mail into `doc`, keeping only what the allowlist allows. */
+function copy(node, doc) {
+  if (node.nodeType === 3) return doc.createTextNode(node.data)
+  if (node.nodeType !== 1) return null
+  const name = node.localName
+  // Only HTML elements: an <a> or <style> inside SVG or MathML is something else.
+  if (node.namespaceURI !== HTML_NS || DROP.has(name)) return null
+  const kids = () => [...node.childNodes].map((c) => copy(c, doc)).filter(Boolean)
+  if (!KEEP.has(name)) {
+    const frag = doc.createDocumentFragment()
+    frag.append(...kids())
+    return frag
+  }
+  const el = doc.createElement(name)
+  for (const attr of node.attributes) {
+    const a = attr.name.toLowerCase()
+    if (ATTRS.has(a)) el.setAttribute(a, attr.value)
+  }
+  if (name === 'a') {
+    const href = safeHref(node.getAttribute('href') || '')
+    if (href) el.setAttribute('href', href)
+  }
+  if (name === 'img') {
+    const src = safeImage(node.getAttribute('src') || '')
+    // Remote images are not loaded: the frame has no network, and loading them tells the sender.
+    if (src) el.setAttribute('src', src)
+    else el.className = 'no-img'
+  }
+  el.append(...kids())
+  return el
+}
+
+/** The mail's own CSS, kept for its layout, without anything that loads or reaches out. */
+function mailCss(doc) {
+  return [...doc.querySelectorAll('style')]
+    .filter((s) => s.namespaceURI === HTML_NS)
+    .map((s) => s.textContent || '')
+    .join('\n')
+    .replace(/@import[^;]*;?/gi, '')
+    .replace(/url\s*\(/gi, 'none(')
+}
+
+/** The sanitized HTML of a mail and its CSS, ready for a shadow root. */
+export function sanitize(html) {
+  const parsed = new DOMParser().parseFromString(html, 'text/html')
+  const frag = document.createDocumentFragment()
+  for (const n of parsed.body.childNodes) {
+    const c = copy(n, document)
+    if (c) frag.append(c)
+  }
+  return { css: mailCss(parsed), content: frag }
+}
+
+/** Plain text with its http(s) links clickable. */
+function linkified(text) {
+  const out = []
+  let last = 0
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"')\]]+/g)) {
+    out.push(document.createTextNode(text.slice(last, m.index)))
+    const a = document.createElement('a')
+    a.setAttribute('href', m[0])
+    a.textContent = m[0]
+    out.push(a)
+    last = m.index + m[0].length
+  }
+  out.push(document.createTextNode(text.slice(last)))
+  return out
+}
+
+const SHEET =
+  ':host{all:initial;display:block}' +
+  '.sheet{background:#fff;color:#222;font:14px/1.5 -apple-system,system-ui,sans-serif;padding:16px;overflow-x:auto;word-wrap:break-word}' +
+  '.sheet img{max-width:100%;height:auto}.sheet img.no-img{display:none}.sheet a{color:#1a5fd1;cursor:pointer}' +
+  '.sheet table{max-width:100%}.sheet pre{white-space:pre-wrap}'
+
+/**
+ * The element that shows a mail. `onLink(url)` gets every clicked link that passed the checks
+ * (http, https, mailto); every click on a link is stopped, whatever it points to.
+ * @param {{ html: string | null, text: string | null }} mail
+ * @param {(url: string) => void} onLink
+ */
+export function mailBody(mail, onLink) {
+  const onClick = (e) => {
+    const link = e.composedPath().find((n) => n && n.nodeType === 1 && (n.localName === 'a' || n.localName === 'area'))
+    if (!link) return
+    e.preventDefault()
+    e.stopPropagation()
+    const href = safeHref(link.getAttribute('href') || '')
+    if (href) onLink(href)
+  }
+  const box = document.createElement('div')
+  box.addEventListener('click', onClick, true)
+  if (!mail.html) {
+    box.className = 'mail-text'
+    box.append(...linkified(mail.text || ''))
+    return box
+  }
+  // The wrapper (`box`) is outside the shadow root: the mail's CSS cannot reach its containment.
+  box.className = 'mail-html'
+  const host = document.createElement('div')
+  host.className = 'mail-host'
+  // Open, so a click's path still shows the link inside; nothing in the mail can run to use it.
+  const root = host.attachShadow({ mode: 'open' })
+  const { css, content } = sanitize(mail.html)
+  const base = document.createElement('style')
+  base.textContent = SHEET
+  const own = document.createElement('style')
+  own.textContent = css
+  const sheet = document.createElement('div')
+  sheet.className = 'sheet'
+  sheet.append(content)
+  root.append(base, own, sheet)
+  root.addEventListener('click', onClick, true)
+  box.append(host)
+  return box
+}

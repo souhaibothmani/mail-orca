@@ -1,0 +1,303 @@
+// Gmail (Gmail API) and Outlook (Microsoft Graph) behind one shape, so the worker does not care.
+import { buildRaw, decodeHeader, fromBase64Url, htmlToText, parseAddresses, quote, toBase64Url } from './mime'
+import { fail } from './oauth'
+import type { MailFull, MailSummary, Person } from './protocol'
+
+/** Calls the provider with a fresh access token; a 401 refreshes once and tries again. */
+export type Http = <T>(method: string, url: string, body?: unknown, headers?: Record<string, string>) => Promise<T>
+
+export type Page = { mails: MailSummary[]; next: string | null }
+
+export type Reply = { mail: MailFull; all: boolean }
+
+export type Send = { to: Person[]; cc: Person[]; subject: string; text: string; reply?: Reply }
+
+export interface MailApi {
+  /** First page (cursor null) or the next one. `known` lets Gmail skip mails it already has. */
+  list(cursor: string | null, known: Map<string, MailSummary>): Promise<Page>
+  unread(): Promise<number | null>
+  get(id: string): Promise<MailFull>
+  setRead(id: string, read: boolean): Promise<void>
+  archive(id: string): Promise<void>
+  send(mail: Send, draft: boolean): Promise<void>
+}
+
+/** At most `n` calls at once: Gmail counts calls per second per user. */
+async function pool<T, R>(items: T[], n: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length)
+  let next = 0
+  const run = async () => {
+    while (next < items.length) {
+      const i = next++
+      out[i] = await work(items[i])
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, run))
+  return out
+}
+
+const PAGE_SIZE = 25
+
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' }
+/** Gmail's snippet comes HTML-escaped. */
+export const unescapeSnippet = (s: string) =>
+  s.replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (_m, k: string) => ENTITIES[k]).replace(/&#(\d+);/g, (_m, n: string) => String.fromCodePoint(Number(n)))
+
+// ---------- Gmail ----------
+
+const GMAIL = 'https://gmail.googleapis.com/gmail/v1/users/me'
+
+type GHeader = { name: string; value: string }
+type GPart = {
+  mimeType?: string
+  filename?: string
+  headers?: GHeader[]
+  body?: { size?: number; data?: string; attachmentId?: string }
+  parts?: GPart[]
+}
+type GMessage = {
+  id: string
+  threadId: string
+  labelIds?: string[]
+  snippet?: string
+  internalDate?: string
+  payload?: GPart
+}
+
+const header = (m: GMessage, name: string) =>
+  m.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? null
+
+function gmailSummary(accountId: string, m: GMessage): MailSummary {
+  const from = parseAddresses(header(m, 'From'))[0] ?? { name: '', email: '' }
+  return {
+    accountId,
+    id: m.id,
+    threadId: m.threadId,
+    from,
+    subject: decodeHeader(header(m, 'Subject') ?? ''),
+    snippet: unescapeSnippet(m.snippet ?? ''),
+    date: Number(m.internalDate) || Date.parse(header(m, 'Date') ?? '') || 0,
+    unread: (m.labelIds ?? []).includes('UNREAD'),
+    attachments: m.payload?.mimeType === 'multipart/mixed'
+  }
+}
+
+/** The best body of a Gmail payload (HTML over text) and the attached files. */
+export function gmailBody(payload: GPart | undefined): { html: string | null; text: string | null; files: { name: string; size: number }[] } {
+  let html: string | null = null
+  let text: string | null = null
+  const files: { name: string; size: number }[] = []
+  const walk = (p: GPart | undefined) => {
+    if (!p) return
+    if (p.filename && p.body?.attachmentId) {
+      files.push({ name: p.filename, size: p.body.size ?? 0 })
+      return
+    }
+    if (p.body?.data) {
+      if (p.mimeType === 'text/html' && html === null) html = fromBase64Url(p.body.data)
+      else if (p.mimeType === 'text/plain' && text === null) text = fromBase64Url(p.body.data)
+    }
+    for (const c of p.parts ?? []) walk(c)
+  }
+  walk(payload)
+  return { html, text, files }
+}
+
+export function gmail(accountId: string, me: Person, http: Http): MailApi {
+  const meta = (id: string) =>
+    http<GMessage>('GET', `${GMAIL}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`)
+  const modify = (id: string, body: { addLabelIds?: string[]; removeLabelIds?: string[] }) =>
+    http('POST', `${GMAIL}/messages/${id}/modify`, body).then(() => undefined)
+
+  return {
+    async list(cursor, known) {
+      const page = await http<{ messages?: { id: string }[]; nextPageToken?: string }>(
+        'GET',
+        `${GMAIL}/messages?labelIds=INBOX&maxResults=${PAGE_SIZE}${cursor ? `&pageToken=${encodeURIComponent(cursor)}` : ''}`
+      )
+      const ids = (page.messages ?? []).map((m) => m.id)
+      // Unread state of mails already known costs one call for all of them, not one each.
+      const unread = new Set<string>()
+      if (ids.some((id) => known.has(id))) {
+        const u = await http<{ messages?: { id: string }[] }>('GET', `${GMAIL}/messages?labelIds=INBOX&labelIds=UNREAD&maxResults=100`)
+        for (const m of u.messages ?? []) unread.add(m.id)
+      }
+      const mails = await pool(ids, 8, async (id) => {
+        const k = known.get(id)
+        if (k) return { ...k, unread: unread.has(id) }
+        return gmailSummary(accountId, await meta(id))
+      })
+      return { mails, next: page.nextPageToken ?? null }
+    },
+    async unread() {
+      const label = await http<{ messagesUnread?: number }>('GET', `${GMAIL}/labels/INBOX`)
+      return label.messagesUnread ?? null
+    },
+    async get(id) {
+      const m = await http<GMessage>('GET', `${GMAIL}/messages/${id}?format=full`)
+      const body = gmailBody(m.payload)
+      return {
+        ...gmailSummary(accountId, m),
+        to: parseAddresses(header(m, 'To')),
+        cc: parseAddresses(header(m, 'Cc')),
+        replyTo: parseAddresses(header(m, 'Reply-To')),
+        html: body.html,
+        text: body.text,
+        messageId: header(m, 'Message-ID') ?? header(m, 'Message-Id'),
+        references: header(m, 'References'),
+        files: body.files
+      }
+    },
+    setRead: (id, read) => modify(id, read ? { removeLabelIds: ['UNREAD'] } : { addLabelIds: ['UNREAD'] }),
+    archive: (id) => modify(id, { removeLabelIds: ['INBOX'] }),
+    async send(mail, draft) {
+      const original = mail.reply?.mail
+      const text = original ? `${mail.text}\n\n${quote(original, original.text ?? htmlToText(original.html ?? ''))}` : mail.text
+      const raw = toBase64Url(
+        buildRaw({
+          from: me,
+          to: mail.to,
+          cc: mail.cc,
+          subject: mail.subject,
+          text,
+          inReplyTo: original?.messageId,
+          references: original?.references
+        })
+      )
+      const message = original ? { raw, threadId: original.threadId } : { raw }
+      if (draft) await http('POST', `${GMAIL}/drafts`, { message })
+      else await http('POST', `${GMAIL}/messages/send`, message)
+    }
+  }
+}
+
+// ---------- Outlook (Microsoft Graph) ----------
+
+const GRAPH = 'https://graph.microsoft.com/v1.0/me'
+
+type GAddress = { emailAddress?: { name?: string; address?: string } }
+type GraphMessage = {
+  id: string
+  conversationId?: string
+  from?: GAddress
+  sender?: GAddress
+  toRecipients?: GAddress[]
+  ccRecipients?: GAddress[]
+  replyTo?: GAddress[]
+  subject?: string
+  bodyPreview?: string
+  body?: { contentType?: string; content?: string }
+  receivedDateTime?: string
+  isRead?: boolean
+  hasAttachments?: boolean
+  internetMessageId?: string
+}
+
+const person = (a: GAddress | undefined): Person => ({ name: a?.emailAddress?.name ?? '', email: a?.emailAddress?.address ?? '' })
+const recipients = (people: Person[]) => people.map((p) => ({ emailAddress: { address: p.email, ...(p.name ? { name: p.name } : {}) } }))
+
+const SUMMARY_FIELDS = 'id,conversationId,from,sender,subject,bodyPreview,receivedDateTime,isRead,hasAttachments'
+
+function outlookSummary(accountId: string, m: GraphMessage): MailSummary {
+  return {
+    accountId,
+    id: m.id,
+    threadId: m.conversationId ?? m.id,
+    from: person(m.from ?? m.sender),
+    subject: m.subject ?? '',
+    snippet: m.bodyPreview ?? '',
+    date: Date.parse(m.receivedDateTime ?? '') || 0,
+    unread: m.isRead === false,
+    attachments: m.hasAttachments === true
+  }
+}
+
+export function outlook(accountId: string, http: Http): MailApi {
+  const msg = (id: string) => `${GRAPH}/messages/${encodeURIComponent(id)}`
+  return {
+    async list(cursor) {
+      // The next page is a whole URL Graph gives; only Graph's own host is followed.
+      const url =
+        cursor && cursor.startsWith('https://graph.microsoft.com/')
+          ? cursor
+          : `${GRAPH}/mailFolders/inbox/messages?$top=${PAGE_SIZE}&$select=${SUMMARY_FIELDS}&$orderby=receivedDateTime%20desc`
+      const page = await http<{ value?: GraphMessage[]; '@odata.nextLink'?: string }>('GET', url)
+      return { mails: (page.value ?? []).map((m) => outlookSummary(accountId, m)), next: page['@odata.nextLink'] ?? null }
+    },
+    async unread() {
+      const box = await http<{ unreadItemCount?: number }>('GET', `${GRAPH}/mailFolders/inbox?$select=unreadItemCount`)
+      return box.unreadItemCount ?? null
+    },
+    async get(id) {
+      const m = await http<GraphMessage>(
+        'GET',
+        `${msg(id)}?$select=${SUMMARY_FIELDS},toRecipients,ccRecipients,replyTo,body,internetMessageId`,
+        undefined,
+        { Prefer: 'outlook.body-content-type="html"' }
+      )
+      let files: { name: string; size: number }[] = []
+      if (m.hasAttachments) {
+        const a = await http<{ value?: { name?: string; size?: number; isInline?: boolean }[] }>(
+          'GET',
+          `${msg(id)}/attachments?$select=name,size,isInline`
+        )
+        files = (a.value ?? []).filter((f) => !f.isInline).map((f) => ({ name: f.name ?? 'file', size: f.size ?? 0 }))
+      }
+      const html = m.body?.contentType?.toLowerCase() === 'html' ? (m.body.content ?? '') : null
+      return {
+        ...outlookSummary(accountId, m),
+        to: (m.toRecipients ?? []).map(person),
+        cc: (m.ccRecipients ?? []).map(person),
+        replyTo: (m.replyTo ?? []).map(person),
+        html,
+        text: html === null ? (m.body?.content ?? '') : null,
+        messageId: m.internetMessageId ?? null,
+        references: null,
+        files
+      }
+    },
+    setRead: (id, read) => http('PATCH', msg(id), { isRead: read }).then(() => undefined),
+    // `archive` is a well-known folder name in Graph: the mailbox's own Archive.
+    archive: (id) => http('POST', `${msg(id)}/move`, { destinationId: 'archive' }).then(() => undefined),
+    async send(mail, draft) {
+      const message = { subject: mail.subject, toRecipients: recipients(mail.to), ccRecipients: recipients(mail.cc) }
+      if (mail.reply) {
+        // Graph writes the quoted original itself and keeps the thread; `comment` is the new text.
+        const verb = mail.reply.all ? (draft ? 'createReplyAll' : 'replyAll') : draft ? 'createReply' : 'reply'
+        await http('POST', `${msg(mail.reply.mail.id)}/${verb}`, { message, comment: mail.text })
+        return
+      }
+      const full = { ...message, body: { contentType: 'Text', content: mail.text } }
+      if (draft) await http('POST', `${GRAPH}/messages`, full)
+      else await http('POST', `${GRAPH}/sendMail`, { message: full, saveToSentItems: true })
+    }
+  }
+}
+
+/** One HTTP call to a provider, with the errors the panel understands. */
+export async function call<T>(token: string, method: string, url: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...headers
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000)
+    })
+  } catch (error) {
+    throw fail('unavailable', `Cannot reach the mail server: ${(error as Error).message}`)
+  }
+  if (response.status === 401) throw fail('expired', 'The mail server refused the token (401).', 401)
+  if (response.status === 429) throw fail('rate_limited', 'Too many calls to the mail server. Wait a minute, then try again.', 429)
+  if (response.status === 404) throw fail('conflict', 'This mail is no longer there.', 404)
+  if (!response.ok) {
+    const text = (await response.text().catch(() => '')).slice(0, 300)
+    throw fail('action_failed', `The mail server answered ${response.status}${text ? `: ${text}` : ''}`, response.status)
+  }
+  const text = await response.text()
+  return (text ? JSON.parse(text) : null) as T
+}

@@ -1,0 +1,62 @@
+// Stand-in for Orca's frame shell and the plugin worker, for dev/check.mjs only (never shipped:
+// the manifest's panel entry is panel/index.html). All people and mails here are made up.
+const root = document.documentElement
+for (const [k, v] of Object.entries({
+  '--orca-background': '#1a1a1a', '--orca-foreground': '#e9e9e9', '--orca-muted': '#242424',
+  '--orca-muted-foreground': '#8e8e8e', '--orca-border': '#2b2b2b', '--orca-accent': '#262626',
+  '--orca-primary': '#4772fa', '--orca-primary-foreground': '#ffffff', '--orca-popover': '#232323',
+  '--orca-destructive': '#e5484d', '--orca-radius': '8px',
+  '--orca-font-sans': 'Inter, -apple-system, system-ui, sans-serif'
+})) root.style.setProperty(k, v)
+const now = Date.now()
+const m = (accountId, id, name, email, subject, snippet, ago, unread = false, attachments = false) =>
+  ({ accountId, id, threadId: id, from: { name, email }, subject, snippet, date: now - ago * 60_000, unread, attachments })
+const G = 'gmail:sam.rivers@example.com', O = 'outlook:sam.rivers@example.org'
+const state = {
+  accounts: [
+    { id: G, provider: 'gmail', email: 'sam.rivers@example.com', name: 'Sam Rivers', storedIn: 'keychain' },
+    { id: O, provider: 'outlook', email: 'sam.rivers@example.org', name: 'Sam Rivers', storedIn: 'keychain' }
+  ],
+  setup: { gmail: true, outlook: true }
+}
+const data = {
+  loadedAt: 1,
+  boxes: [
+    { accountId: G, unread: 2, next: 'p2', error: null, mails: [
+      m(G, 'g1', 'Nora Vale', 'nora@acme.test', 'Q1 plan: numbers for Thursday', 'Hi Sam, attached the draft numbers for the Q1 plan. Can you check the second tab before', 12, true, true),
+      m(G, 'g2', 'Build Bot', 'bot@ci.test', 'Build #412 passed', 'All 318 checks passed on main.', 95),
+      m(G, 'g3', 'Leo Marsh', 'leo@studio.test', 'Re: logo files', 'Here are the logo files in SVG and PNG.', 60 * 26, true)
+    ] },
+    { accountId: O, unread: 1, next: null, error: null, mails: [
+      m(O, 'o1', 'Ivy Chen', 'ivy@north.test', 'Contract review — next steps', 'Thanks for the call today. As agreed, the next steps are', 40, true),
+      m(O, 'o2', 'Travel Desk', 'trips@travel.test', 'Your booking is confirmed', 'Booking ref KX29P. Check-in opens 24 hours before departure.', 60 * 50)
+    ] }
+  ]
+}
+const full = (row) => ({ ...row, to: [{ name: 'Sam Rivers', email: row.accountId.split(':')[1] }], cc: [], replyTo: [],
+  html: row.id === 'g1' ? '<div style="font-family:Arial"><p>Hi Sam,</p><p>attached the draft numbers for the <b>Q1 plan</b>. Can you check the second tab before Thursday?</p><p><a href="https://example.com/sheet">Open the sheet</a></p><img src="https://tracker.test/p.gif"><script>alert(1)</script><p onclick="x()">Thanks,<br>Nora</p></div>' : null,
+  text: row.id === 'g1' ? null : `${row.snippet}\n\nMore at https://example.com/info\n\n— ${row.from.name}`,
+  messageId: null, references: null, files: row.attachments ? [{ name: 'q1-plan.xlsx', size: 48211 }] : [] })
+const handlers = {}
+window.__sent = []
+const answers = {
+  'accounts.list': () => state,
+  'inbox.load': () => data,
+  'inbox.more': () => data,
+  'mail.open': (r) => ({ mail: full(data.boxes.flatMap((b) => b.mails).find((x) => x.id === r.id)) }),
+  'mail.archive': () => ({ ok: true }),
+  'mail.setRead': () => ({ ok: true }),
+  'mail.replyTo': (r) => ({ to: 'Nora Vale <nora@acme.test>', cc: '', subject: 'Re: Q1 plan: numbers for Thursday' }),
+  'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
+  'setup.save': () => state,
+  'account.start': () => ({ flowId: 'f1', url: 'https://accounts.google.com/o/oauth2/v2/auth?x=1' }),
+  'account.finish': () => state,
+  'account.remove': () => state
+}
+window.orca = {
+  plugin: {
+    request: async (name, input) => { await new Promise((r) => setTimeout(r, 20)); return answers[name](input) },
+    on: (e, fn) => { (handlers[e] ||= []).push(fn); return { dispose() {} } }
+  },
+  shell: { openExternal: async (url) => { window.__opened = url; return { opened: true } } }
+}

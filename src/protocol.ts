@@ -1,0 +1,117 @@
+// The panel <-> worker contract, declared once: panel/app.js and src/worker.ts both follow it.
+export {}
+
+declare module 'orca' {
+  interface PluginRequests {
+    /** The connected mailboxes, and whether the OAuth apps are set up. */
+    'accounts.list': { output: AccountsState }
+    /** Saves the OAuth app ids (from Google Cloud and Microsoft Entra). Empty fields are kept. */
+    'setup.save': { input: SetupInput; output: AccountsState }
+    /**
+     * Starts a sign-in: answers the URL to open in the browser. The worker waits on a local port
+     * for the browser to come back; `account.finish` takes the address by hand when it cannot.
+     */
+    'account.start': { input: { provider: Provider }; output: { flowId: string; url: string } }
+    /** Finishes a sign-in with the address the browser landed on (`http://127.0.0.1:…/?code=…`). */
+    'account.finish': { input: { flowId: string; redirect: string }; output: AccountsState }
+    /** Forgets a mailbox: its token and its kept inbox. */
+    'account.remove': { input: { accountId: string }; output: AccountsState }
+    /** The inboxes. Answers the kept copy at once; an old one reloads behind it (`inbox.reloaded`). */
+    'inbox.load': { input: { fresh?: boolean }; output: InboxData }
+    /** The next page of one mailbox's inbox, older than what is shown. */
+    'inbox.more': { input: { accountId: string }; output: InboxData }
+    /** One message in full. Marks it read. */
+    'mail.open': { input: MailRef; output: { mail: MailFull } }
+    'mail.archive': { input: MailRef; output: { ok: true } }
+    'mail.setRead': { input: MailRef & { read: boolean }; output: { ok: true } }
+    /** A reply's first To, Cc and Subject; `all` also answers everyone else on the mail. */
+    'mail.replyTo': { input: MailRef & { all: boolean }; output: { to: string; cc: string; subject: string } }
+    /** Sends now, or saves in the mailbox's real Drafts folder (`draft: true`). */
+    'mail.send': { input: Outgoing; output: { ok: true } }
+  }
+  interface PluginPanelEvents {
+    'accounts.changed': { at: number }
+    /** A reload landed; panels ask `inbox.load` for it (a post is capped at 256 KiB). */
+    'inbox.reloaded': { loadedAt: number }
+    /** A message left the inbox (archived) or changed (read state) here or in another panel. */
+    'mail.changed': { accountId: string; id: string; archived?: boolean; unread?: boolean }
+    /** A sign-in that the worker finished by itself, or that failed. */
+    'account.flow': { flowId: string; ok: boolean; error?: string }
+  }
+}
+
+export type Provider = 'gmail' | 'outlook'
+
+export type Account = {
+  /** provider + ':' + email, e.g. gmail:me@gmail.com. */
+  id: string
+  provider: Provider
+  email: string
+  name: string
+  storedIn: 'keychain' | 'storage'
+}
+
+export type AccountsState = {
+  accounts: Account[]
+  setup: { gmail: boolean; outlook: boolean }
+}
+
+export type SetupInput = { googleClientId?: string; googleClientSecret?: string; microsoftClientId?: string }
+
+export type Person = { name: string; email: string }
+
+/** One row of an inbox. */
+export type MailSummary = {
+  accountId: string
+  id: string
+  threadId: string
+  from: Person
+  subject: string
+  snippet: string
+  /** ms since epoch. */
+  date: number
+  unread: boolean
+  attachments: boolean
+}
+
+export type MailFull = MailSummary & {
+  to: Person[]
+  cc: Person[]
+  replyTo: Person[]
+  /** One of the two; HTML wins when the mail has it. */
+  html: string | null
+  text: string | null
+  /** For replies: Message-ID and References of this mail (Gmail threads by them). */
+  messageId: string | null
+  references: string | null
+  files: { name: string; size: number }[]
+}
+
+export type InboxBox = {
+  accountId: string
+  mails: MailSummary[]
+  /** Unread in the whole inbox, as the provider counts it; null when unknown. */
+  unread: number | null
+  /** Where the next page starts; null at the end. */
+  next: string | null
+  /** The last error of this mailbox's reload, shown on its row; null when it loaded. */
+  error: string | null
+  /** When older pages were last loaded ("Load older mail"); they stay 10 min after it. */
+  moreAt?: number | null
+}
+
+export type InboxData = { boxes: InboxBox[]; loadedAt: number }
+
+export type MailRef = { accountId: string; id: string }
+
+export type Outgoing = {
+  accountId: string
+  to: string
+  cc: string
+  subject: string
+  /** Plain text, typed in the panel. */
+  body: string
+  draft: boolean
+  /** A reply: the mail it answers. `all` also answers everyone else on it. */
+  reply?: { id: string; all: boolean }
+}

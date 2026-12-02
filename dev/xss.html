@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <!-- The panel frame's CSP (from Orca), plus 'self' so this page can load mailbody.js. Inline
+         script and javascript: URLs run under it, as they would in the real panel. -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'" />
+    <link rel="stylesheet" href="../panel/style.css" />
+    <style>#out { width: 360px; margin: 120px 16px 0; }</style>
+  </head>
+  <body>
+    <div id="out"></div>
+    <script type="module">
+      import { mailBody } from '../panel/mailbody.js'
+      window.opened = []
+      window.show = (html) => {
+        const out = document.getElementById('out')
+        out.replaceChildren(mailBody({ html, text: null }, (url) => window.opened.push(url)))
+        const sheet = out.querySelector('.mail-host').shadowRoot.querySelector('.sheet')
+        return sheet.innerHTML
+      }
+      window.ready = true
+    </script>
+  </body>
+</html>

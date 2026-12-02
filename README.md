@@ -1,0 +1,123 @@
+# Mail for Orca
+
+Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailbox at a time.
+
+1. **Inbox**: the name on top (**All inboxes**, or a mailbox) opens the switcher: All inboxes, each
+   mailbox with its unread count, and **Manage mailboxes**. Rows are newest first; in All inboxes a
+   coloured dot tells the mailboxes apart. Hover a row to mark it read or unread, or to archive it.
+   **Load older mail** goes further back. The pencil starts a new mail.
+2. **Mail**: sender, To, Cc, date, the mailbox it is in, then the mail. **Reply**, **Reply all**,
+   mark as unread, archive. Opening a mail marks it read, here and in Gmail or Outlook. Links open in
+   your browser. Attachments are listed by name and size (download them in Gmail or Outlook).
+3. **Compose**: From (for a new mail), To, Cc, Subject, the text. **Send** (or Ctrl/Cmd+Enter)
+   sends; **Save as draft** puts it in the mailbox's real Drafts folder, so you can finish it in
+   Gmail or Outlook. A reply quotes the original under your text and stays in its thread.
+4. **Mailboxes**: add and remove mailboxes, and the one-time setup below.
+
+**Archive** means what it means in each mailbox: in Gmail the mail leaves the Inbox (it stays in All
+Mail); in Outlook it moves to the Archive folder. The plugin never deletes mail.
+
+## What is kept between starts
+
+The inbox rows (up to 200 per mailbox, no bodies) are kept in the plugin's storage, so the panel
+shows them at once. When they are older than 30 s, the worker reloads every mailbox in the
+background and the panel takes the new rows when they land. While the panel is shown it asks every
+minute; reloads start at most once every 55 s, and after a failure wait 1, 2, then 5 minutes. A
+mailbox that fails keeps its rows and shows why on top of the list.
+
+Gmail costs little per reload: two list calls, the unread count, and one call per mail it has not
+seen yet. Outlook costs two calls.
+
+## Set up (once)
+
+The plugin signs in with OAuth, as a desktop mail app does. You need your own app id from Google
+and from Microsoft; the plugin keeps them in its storage (the Google secret in the OS keychain).
+
+### Google (Gmail and Google Workspace)
+
+1. Open https://console.cloud.google.com and create a project, for example "Orca Mail".
+2. **APIs & Services → Library**: enable the **Gmail API**.
+3. **Google Auth Platform → Branding**: app name and your email. **Audience**: External.
+4. **Data Access → Add or remove scopes**: add `https://www.googleapis.com/auth/gmail.modify`.
+5. **Audience → Publish app** (status "In production"). In "Testing" Google ends the sign-in
+   every 7 days. No review is needed for your own use: at sign-in Google says the app is not
+   verified; choose **Advanced → Go to Orca Mail**.
+6. **Clients → Create client → Desktop app**. Copy the **Client ID** and the **Client secret**.
+
+A Google Workspace mailbox: if its admin blocks apps that are not verified, the admin must trust
+this client id (Admin console → Security → API controls → App access control).
+
+### Microsoft (outlook.com, hotmail.com)
+
+1. Open https://entra.microsoft.com → **App registrations → New registration**, in a directory you
+   control. Name: "Orca Mail". Supported account types: **Accounts in any organizational directory
+   and personal Microsoft accounts**.
+2. **Authentication → Add a platform → Mobile and desktop applications**. Custom redirect URI:
+   `http://localhost`. Save.
+3. **API permissions → Add → Microsoft Graph → Delegated**: `Mail.ReadWrite`, `Mail.Send`,
+   `User.Read`, `offline_access`.
+4. Copy the **Application (client) ID** from Overview. No secret is needed.
+
+### In the panel
+
+1. **Mailboxes → Setup: OAuth apps**: paste the Google client ID and secret and the Microsoft
+   client ID. **Save**.
+2. **Add Gmail** or **Add Outlook**. The browser opens; sign in and allow access.
+3. The browser comes back to a local address (`http://127.0.0.1:…` or `http://localhost:…`) that
+   the plugin listens on for 10 minutes, and says "Mailbox connected". If the browser shows "can't
+   connect" instead, copy the whole address from its address bar into the panel and press
+   **Finish**.
+4. Repeat for every mailbox. Each one's refresh token stays in the OS keychain (plugin storage when
+   the machine has no keychain). **Remove** forgets it; the mailbox itself is not touched.
+
+## Install and update
+
+```sh
+orca plugin install souhaibothmani/mail-orca --ref main
+```
+
+Orca has no Update button for a plugin installed from a Git URL, and `update` follows release tags
+(`vX.Y.Z`), not the last commit. Do **not** use Remove: it deletes the plugin's data folder
+(mailboxes, tokens, kept inbox).
+
+```sh
+orca plugin update souhaibothmani.mail-orca
+```
+
+If it asks for approval, run it again with `--approve ap1-…` and the code it prints. Then close and
+open the panel.
+
+## How it works
+
+- `panel/index.html`, `panel/app.js`, `panel/style.css`: the screens, plain DOM in Orca's sandboxed
+  frame, coloured from the `--orca-*` theme variables. The frame has no network; it asks the worker.
+- `panel/mailbody.js`: an HTML mail is rebuilt from an allowlist (plain HTML text and table
+  elements, no SVG or MathML, no handlers, links only to http(s) and mailto) and drawn on a white
+  sheet in a shadow root, inside a wrapper that keeps even fixed elements in its box. Remote
+  images are not loaded (the frame has no network, and loading them would tell the sender).
+- `panel/logic.js`: order, unread counts, dates.
+- `src/worker.ts`: the only part that calls Google and Microsoft. It runs on the machine where the
+  Orca app runs (your desktop), not on an SSH host.
+- `src/oauth.ts`: PKCE sign-in and the one-shot local server for the browser's return.
+- `src/providers.ts`: Gmail API and Microsoft Graph behind one shape.
+- `src/mime.ts`: addresses, encoded headers, the raw message Gmail sends, reply quoting.
+- `src/protocol.ts`: the request and event types both sides share.
+
+## Not in this version
+
+- Search, folders other than the Inbox, labels, attachments to download or add, forwarding.
+- HTML in what you write: mail goes out as plain text.
+- Work or school Microsoft 365 mailboxes may need their admin to approve the app.
+
+## Develop
+
+```sh
+orca plugin test .        # mime, panel logic, and the worker over a fake Gmail and Outlook
+orca plugin validate .
+orca plugin dev watch .   # load into Orca, reload on save
+python3 -m http.server 8790 --bind 127.0.0.1 --directory .   # dev/harness.html with dev/mock.js
+CHROME=/path/to/chrome-headless-shell node dev/xss-check.mjs  # attacks the mail body under the panel's CSP
+```
+
+Run `dev/xss-check.mjs` after any change to `panel/mailbody.js`: the panel frame can reach every
+mailbox through the worker, so a mail must never run code there.
