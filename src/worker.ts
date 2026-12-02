@@ -711,11 +711,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   // the clock calls nothing at all.
   const tick = setInterval(() => {
     void (async () => {
+      // A full reload (a visible panel's) just happened: it already covered these mailboxes.
+      if (Date.now() - fullAt < BACKGROUND_MS) return
       const on = await notifyMap()
       const ids = new Set<string>()
+      let mail: boolean | null = null
       for (const a of await accounts()) {
         if (!on[a.id]) continue
-        if (a.provider === 'applemail' && !(await mailRunning(runner))) continue
+        if (a.provider === 'applemail') {
+          // Asked once per tick, for every Apple Mail mailbox.
+          mail ??= await mailRunning(runner)
+          if (!mail) continue
+        }
         ids.add(a.id)
       }
       if (!ids.size || loading) return

@@ -1,5 +1,5 @@
 // Notifications with a click target (src/notify.ts), run by `orca plugin test .`.
-import { assert, test } from 'orca/testing'
+import { afterEach, assert, test } from 'orca/testing'
 import * as N from './notify'
 
 test('text: one line, no control characters, cut with an ellipsis', () => {
@@ -55,9 +55,16 @@ test("without alerter: Orca's notification, and the target waits once for a pane
 })
 
 /** A fake alerter: a shell script that answers like the real one would. */
+const dirs: string[] = []
+afterEach(async () => {
+  const fs = await import('node:fs')
+  for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true })
+})
+
 async function fakeAlerter(name: string, script: string): Promise<string> {
   const fs = await import('node:fs')
   const dir = fs.mkdtempSync(`${(await import('node:os')).tmpdir()}/alerter-`)
+  dirs.push(dir)
   const path = `${dir}/${name}`
   fs.writeFileSync(path, `#!/bin/sh\n${script}\n`)
   fs.chmodSync(path, 0o755)
@@ -112,7 +119,8 @@ test('alerter answers: a click opens, a bad exit or a quick silence falls back, 
 
 test('alerter: a newer note of the group and dispose end the waiting one without a fallback', async () => {
   // Like alerter 26: SIGTERM ends it with exit 1 and no output.
-  const slow = await fakeAlerter('slow', `trap 'exit 1' TERM; sleep 30 & wait`)
+  // `exec`: the sleep is the process itself, so ending it leaves nothing behind.
+  const slow = await fakeAlerter('slow', `exec sleep 30`)
   const h = host()
   const n = N.createNotifier(h.api, 'x', null, { alerter: slow })
   await n.show(note('chat-1', 'a'))

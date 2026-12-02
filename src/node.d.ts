@@ -79,6 +79,7 @@ declare module 'node:fs' {
   export function mkdtempSync(prefix: string): string
   export function writeFileSync(path: string, data: string): void
   export function chmodSync(path: string, mode: number): void
+  export function rmSync(path: string, options: { recursive: boolean; force: boolean }): void
 }
 
 declare module 'node:url' {

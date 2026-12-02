@@ -1326,6 +1326,11 @@ orca.plugin.on('accounts.changed', () => {
   void loadState().then(() => load(false, true))
 })
 orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
+  // A hidden panel waits: it asks again when it is shown (poll on visibilitychange). Asking now
+  // would make the worker reload every mailbox behind the clock's partial reloads.
+  if (document.visibilityState !== 'visible') return
+  if (S.data?.loadedAt !== loadedAt) void load(false, true)
+}) => {
   if (S.data?.loadedAt !== loadedAt) void load(false, true)
 })
 orca.plugin.on('mail.changed', (change) => applyChange(change))
