@@ -1100,3 +1100,8 @@ h2.sec .num,
 .menu .row-item.on .label {
   font-weight: 600;
 }
+
+.menu .icon-btn.bell {
+  padding: 0;
+  min-height: 0;
+}

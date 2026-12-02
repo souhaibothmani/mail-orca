@@ -1335,6 +1335,11 @@ orca.plugin.on('mail.changed', (change) => applyChange(change))
  */
 function openTarget(target) {
   if (!target || !accountOf(target.accountId)) return
+  // Writing a mail: stay; say what came instead of leaving the text behind.
+  if (S.screen === 'compose' && S.compose && (S.compose.body.trim() || S.compose.subject.trim() || S.compose.to.trim())) {
+    notify('New mail: open it from the inbox when you are done')
+    return
+  }
   if (!target.id) {
     setView(target.accountId)
     go('inbox')
@@ -1356,7 +1361,11 @@ function openTarget(target) {
   )
 }
 
-orca.plugin.on('notify.open', ({ target }) => openTarget(target))
+orca.plugin.on('notify.open', ({ target }) => {
+  openTarget(target)
+  // Taken here: the same mail must not open again when the panel is next shown.
+  request('notify.pending').catch(() => undefined)
+})
 
 /** Back in the panel: a notification shown without a click target may still be waiting. */
 function takePending() {

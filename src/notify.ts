@@ -2,7 +2,7 @@
 // WhatsApp, calendar): copy this file as it is; each plugin passes its own icon and target.
 //
 // Orca's own notifications (notifications.show) carry a title and a plain body, put the plugin id
-// in front, and tell the plugin nothing about a click. So, on a Mac with `alerter`
+// in front, and tell the plugin nothing about a click. So, on a Mac with `alerter` 26 or later
 // (brew install vjeantet/tap/alerter), the worker shows a native notification itself: the
 // plugin's icon, a title, a subtitle, the text. A click brings Orca to the front and posts
 // `notify.open` with the target to the plugin's panels. Without alerter (or off a Mac), Orca's
@@ -35,8 +35,15 @@ type Host = {
 const ALERTER_PATHS = ['/opt/homebrew/bin/alerter', '/usr/local/bin/alerter']
 /** A native notification waits this long for a click, then its process ends. */
 const WAIT_S = 900
-/** At most this many native notifications wait at once; the oldest gives way. */
-const MAX_WAITING = 8
+/**
+ * At most this many native notifications wait for a click at once. Ending an alerter also takes
+ * its notification off the screen, so the oldest gives way only past this many.
+ */
+const MAX_WAITING = 20
+/** An alerter that ends this fast with no answer did not show anything (bad flag, no permission). */
+const FAILED_FAST_MS = 1500
+/** Orca's bundle id: `open -b` finds the app whatever its name in /Applications. */
+const ORCA_BUNDLE = 'com.stablyai.orca'
 /** A target from the fallback opens if a panel comes back within this time. */
 const PENDING_MS = 60_000
 
@@ -49,12 +56,15 @@ export function clip(text: string, max: number): string {
   return one.length > max ? `${one.slice(0, max - 1).trimEnd()}…` : one
 }
 
-/** The alerter command line for a note (exported for tests). */
+/**
+ * The alerter command line for a note (exported for tests). Alerter 26 takes long options only;
+ * the `--name=value` form also keeps a value that starts with "-" from being read as an option.
+ */
 export function alerterArgs(note: Note, icon: string | null, sender: string): string[] {
-  const args = ['-title', clip(note.title, 80) || sender, '-message', clip(note.body, 300) || ' ', '-timeout', String(WAIT_S), '-json']
-  if (note.subtitle) args.push('-subtitle', clip(note.subtitle, 80))
-  if (icon) args.push('-appIcon', icon)
-  if (note.group) args.push('-group', `${sender}:${note.group}`.slice(0, 120))
+  const args = [`--title=${clip(note.title, 80) || sender}`, `--message=${clip(note.body, 300) || ' '}`, `--timeout=${WAIT_S}`, '--json']
+  if (note.subtitle) args.push(`--subtitle=${clip(note.subtitle, 80)}`)
+  if (icon) args.push(`--app-icon=${icon}`)
+  if (note.group) args.push(`--group=${`${sender}:${note.group}`.slice(0, 120)}`)
   return args
 }
 
@@ -76,14 +86,19 @@ export type Notifier = {
   dispose(): void
 }
 
+export type NotifierOptions = {
+  /** Tests: where alerter is (null = none), instead of looking in Homebrew's folders on a Mac. */
+  alerter?: string | null
+}
+
 /**
  * @param sender a short name for groups and logs, e.g. "mail-orca"
  * @param iconUrl the plugin's PNG icon, e.g. new URL('../assets/notify.png', import.meta.url)
- * @param appName the app a click brings to the front (Orca's name in /Applications)
  */
-export function createNotifier(orca: Host, sender: string, iconUrl: URL | null, appName = 'Orca'): Notifier {
-  let alerter: Promise<string | null> | null = null
-  const waiting: { kill(): void }[] = []
+export function createNotifier(orca: Host, sender: string, iconUrl: URL | null, options: NotifierOptions = {}): Notifier {
+  let alerter: Promise<string | null> | null = 'alerter' in options ? Promise.resolve(options.alerter ?? null) : null
+  /** Alerters waiting for a click; `replaced` ones ended because a newer one of their group came. */
+  const waiting: { group: string | null; replaced: boolean; kill(): void }[] = []
   let pending: { target: Target; at: number } | null = null
 
   const findAlerter = () =>
@@ -109,29 +124,70 @@ export function createNotifier(orca: Host, sender: string, iconUrl: URL | null, 
     }
   }
 
-  /** Brings Orca to the front and tells the panels where to go. */
+  /**
+   * Brings Orca to the front and tells the panels where to go. The target also waits, for a panel
+   * that is not open yet; a panel that opened it takes it with `notify.pending`.
+   */
   const open = async (target: Target) => {
     try {
       const { execFile } = await import('node:child_process')
-      execFile('/usr/bin/open', ['-a', appName], {}, () => undefined)
+      execFile('/usr/bin/open', ['-b', ORCA_BUNDLE], {}, (err) => {
+        if (err) execFile('/usr/bin/open', ['-a', 'Orca'], {}, () => undefined)
+      })
     } catch {}
     pending = { target, at: Date.now() }
     orca.panels.post('notify.open', { target })
   }
 
+  /** Orca's own notification: title and body only. The target waits for a panel to come back. */
+  const fallback = async (note: Note) => {
+    const title = clip(note.subtitle ? `${note.title} · ${note.subtitle}` : note.title, 110)
+    pending = { target: note.target, at: Date.now() }
+    await orca.host.call('notifications.show', { title, body: clip(note.body, 300) }).catch((e: Error) => orca.log(`notification failed: ${e.message}`))
+  }
+
   const native = async (bin: string, note: Note) => {
     const { spawn } = await import('node:child_process')
+    const started = Date.now()
+    const group = note.group ?? null
+    // A newer note of the same group (one chat, one meeting) takes the older one's place: end it
+    // here, marked, so its quiet exit is not taken for a failure.
+    for (const w of waiting) {
+      if (group && w.group === group && !w.replaced) {
+        w.replaced = true
+        w.kill()
+      }
+    }
     const child = spawn(bin, alerterArgs(note, await iconPath(), sender), { stdio: ['ignore', 'pipe', 'ignore'] })
     let out = ''
     child.stdout?.on('data', (c: Uint8Array) => (out += Buffer.from(c).toString('utf8')))
-    const entry = { kill: () => child.kill() }
+    const entry = { group, replaced: false, kill: () => child.kill() }
     waiting.push(entry)
-    while (waiting.length > MAX_WAITING) waiting.shift()?.kill()
-    child.on('error', (e: Error) => orca.log(`alerter: ${e.message}`))
-    child.on('close', () => {
+    while (waiting.length > MAX_WAITING) {
+      const old = waiting.shift()
+      if (old) {
+        old.replaced = true
+        old.kill()
+      }
+    }
+    let failed = false
+    child.on('error', (e: Error) => {
+      failed = true
+      orca.log(`alerter: ${e.message}`)
+    })
+    child.on('close', (code: number | null) => {
       const i = waiting.indexOf(entry)
       if (i >= 0) waiting.splice(i, 1)
-      if (wasClicked(out)) void open(note.target)
+      if (wasClicked(out)) {
+        void open(note.target)
+        return
+      }
+      if (entry.replaced) return
+      // Nothing shown (an old alerter, a bad flag, no permission): Orca's notification instead.
+      if (failed || (code !== 0 && code !== null) || (!out.trim() && Date.now() - started < FAILED_FAST_MS)) {
+        orca.log(`alerter showed nothing (exit ${code}); using Orca's notification`)
+        void fallback(note)
+      }
     })
   }
 
@@ -146,10 +202,7 @@ export function createNotifier(orca: Host, sender: string, iconUrl: URL | null, 
           orca.log(`native notification failed, using Orca's: ${(e as Error).message}`)
         }
       }
-      // Orca's own: title and body only. The target waits for a panel to come back.
-      const title = clip(note.subtitle ? `${note.title} · ${note.subtitle}` : note.title, 110)
-      pending = { target: note.target, at: Date.now() }
-      await orca.host.call('notifications.show', { title, body: clip(note.body, 300) }).catch((e: Error) => orca.log(`notification failed: ${e.message}`))
+      await fallback(note)
     },
     takePending() {
       const p = pending

@@ -31,7 +31,12 @@ Mail); in Outlook it moves to the Archive folder. The plugin never deletes mail.
 Each mailbox has a bell, in the switcher on top and in **Mailboxes**: off at first, so only the
 mailboxes you choose ever notify. With the bell on, a new unread mail (not one from an older page)
 shows a notification: the sender, the subject, the first words. More than 3 at once become one
-"N new mails". The first reload after turning a bell on only sets the starting point.
+"N new mails". News is what came since the last reload; a copy older than 15 minutes (Orca was
+closed, the Mac slept) only sets the starting point, so nothing old is replayed.
+
+The status bar shows **✉ N**, the unread mail of the mailboxes with the bell on (hidden at none).
+It also keeps the plugin running while it is enabled, so mail is checked every minute without the
+panel open. Orca opens no panel from the status bar: the notification is the way to the mail.
 
 On a Mac with **alerter** (`brew install vjeantet/tap/alerter`, once; macOS then asks to allow
 notifications from alerter), the notification is a native one with the Mail icon, and a click

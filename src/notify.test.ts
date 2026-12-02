@@ -15,17 +15,19 @@ test('alerter: title, subtitle, text, icon and group; a click is told apart from
     'slack-orca'
   )
   assert.deepEqual(args, [
-    '-title', 'Ruben Van Dam',
-    '-message', 'Can you look at this?',
-    '-timeout', '900',
-    '-json',
-    '-subtitle', '#knowledge-foundation',
-    '-appIcon', '/plugins/slack/assets/notify.png',
-    '-group', 'slack-orca:C1'
+    '--title=Ruben Van Dam',
+    '--message=Can you look at this?',
+    '--timeout=900',
+    '--json',
+    '--subtitle=#knowledge-foundation',
+    '--app-icon=/plugins/slack/assets/notify.png',
+    '--group=slack-orca:C1'
   ])
   // An empty title falls back to the plugin, an empty text to a space (alerter needs one).
   const bare = N.alerterArgs({ title: '', body: '', target: {} }, null, 'mail-orca')
-  assert.deepEqual(bare.slice(0, 4), ['-title', 'mail-orca', '-message', ' '])
+  assert.deepEqual(bare.slice(0, 2), ['--title=mail-orca', '--message= '])
+  // A text that starts with "-" stays a value, never an option.
+  assert.equal(N.alerterArgs({ title: '-50% off', body: '--json', target: {} }, null, 'x')[0], '--title=-50% off')
   assert.equal(N.wasClicked('{"activationType":"contentsClicked","activationAt":"x"}'), true)
   assert.equal(N.wasClicked('{"activationType":"closed"}'), false)
   assert.equal(N.wasClicked('{"activationType":"timeout"}'), false)
@@ -42,7 +44,8 @@ test("without alerter: Orca's notification, and the target waits once for a pane
       log: () => undefined
     },
     'mail-orca',
-    null
+    null,
+    { alerter: null }
   )
   await notifier.show({ title: 'Nora Vale', subtitle: 'Q1 plan', body: 'Hi Sam,\nthe numbers', target: { accountId: 'gmail:a', id: 'm1' } })
   assert.deepEqual(shown, [{ title: 'Nora Vale · Q1 plan', body: 'Hi Sam, the numbers' }])

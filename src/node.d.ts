@@ -90,7 +90,7 @@ declare module 'node:child_process' {
   ): {
     stdout: { on(event: 'data', listener: (chunk: Uint8Array) => void): void } | null
     on(event: 'error', listener: (error: Error) => void): void
-    on(event: 'close', listener: () => void): void
+    on(event: 'close', listener: (code: number | null) => void): void
     kill(): void
   }
 }

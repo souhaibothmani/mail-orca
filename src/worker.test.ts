@@ -3,6 +3,9 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import { fromBase64Url, toBase64Url } from './mime'
 import * as main from './worker'
 
+// Notifications go through Orca's fallback in tests, also on a Mac with alerter installed.
+main.useNotifyOptions({ alerter: null })
+
 type Call = { method: string; url: string; body: unknown; auth?: string }
 
 const idToken = (claims: object) => `x.${toBase64Url(JSON.stringify(claims))}.y`
@@ -908,7 +911,38 @@ test('new mail notifies only for the mailboxes switched on, after a first baseli
   await worker.request('inbox.load', { fresh: true })
   await new Promise((r) => setTimeout(r, 10))
   assert.equal(host.callsOf('notifications.show').length, 1)
+  // The status bar counts unread mail of the mailboxes with the bell on (Gmail: g1, g5, g6).
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(host.callsOf('statusBar.update').at(-1), { id: 'unread', text: '✉ 3', visible: true, tooltip: '3 unread in the mailboxes with the bell on' })
   st = await worker.request('account.notify', { accountId: 'gmail:me@gmail.com', on: false })
   assert.equal(st.accounts.find((a) => a.id === 'gmail:me@gmail.com')?.notify, undefined)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(host.callsOf('statusBar.update').at(-1), { id: 'unread', visible: false })
   await worker.deactivate()
+})
+
+test('news after a failed reload still notifies; a copy older than 15 minutes is only a baseline', async () => {
+  const { api, host, worker } = await ready()
+  await worker.request('account.notify', { accountId: 'gmail:me@gmail.com', on: true })
+  await worker.request('inbox.load', { fresh: true })
+  // A reload that fails for Gmail keeps the old rows; the next one finds the new mail.
+  const real = globalThis.fetch
+  globalThis.fetch = (async (input: string, init?: RequestInit) =>
+    String(input).startsWith('https://gmail.googleapis.com') ? new Response('', { status: 503 }) : real(input, init)) as typeof fetch
+  await worker.request('inbox.load', { fresh: true })
+  globalThis.fetch = real
+  api.gmail.unshift({ id: 'g7', threadId: 'gt7', labelIds: ['INBOX', 'UNREAD'], snippet: 'after the outage', internalDate: '7000', from: 'Ann <ann@a.com>', subject: 'Back' })
+  await worker.request('inbox.load', { fresh: true })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  await worker.deactivate()
+
+  // A new worker with a kept copy from long ago: no replay of what came meanwhile.
+  const kept = host.data().storage.inbox as { loadedAt: number }
+  const later = await mountWorker(main, { host: mockHost({ storage: { ...(host.data().storage as Record<string, never>), inbox: { ...kept, loadedAt: 1 } as never } }) })
+  api.gmail.unshift({ id: 'g8', threadId: 'gt8', labelIds: ['INBOX', 'UNREAD'], snippet: 'old news', internalDate: '8000', from: 'Bo <bo@b.io>', subject: 'Old' })
+  await later.request('inbox.load', { fresh: true })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(later.host.callsOf('notifications.show').length, 0)
+  await later.deactivate()
 })
