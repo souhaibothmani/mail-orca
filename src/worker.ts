@@ -7,6 +7,7 @@ import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refres
 import type { Flow, Listener, OAuthApp, OAuthProvider, Tokens } from './oauth'
 import { formatPerson, replyRecipients, replySubject, splitRecipients } from './mime'
 import { MAX_IMAGE_BYTES, fetchImage, toDataUrl } from './images'
+import { createNotifier } from './notify'
 import { remember, score, suggest } from './people'
 import type { Index } from './people'
 import { appleMail, listMailAccounts, osascriptRunner } from './applemail'
@@ -33,6 +34,7 @@ const OLD_SETUP_KEY = 'setup'
 const OLD_GOOGLE_SECRET_KEY = 'google.secret'
 const INBOX_KEY = 'inbox'
 const PEOPLE_KEY = 'people'
+const NOTIFY_KEY = 'notify'
 const COLORS_KEY = 'colors'
 const tokenKey = (accountId: string) => `token.${accountId}`
 
@@ -66,6 +68,13 @@ async function useKeychain(orca: OrcaWorkerApi): Promise<boolean> {
   }
 }
 
+let stopNotifier: (() => void) | null = null
+/** Orca awaits it before the worker stops: waiting native notifications end with it. */
+export function deactivate(): void {
+  stopNotifier?.()
+  stopNotifier = null
+}
+
 /** Tests swap the osascript runner for a fake Apple Mail. */
 let testRunner: Runner | null = null
 export function useAppleMailRunner(runner: Runner | null): void {
@@ -75,6 +84,12 @@ export function useAppleMailRunner(runner: Runner | null): void {
 export default function activate(orca: OrcaWorkerApi): void {
   const log = (m: string) => orca.log(m)
   const runner: Runner = testRunner ?? osascriptRunner(log)
+  const notifier = createNotifier(
+    orca as unknown as Parameters<typeof createNotifier>[0],
+    'mail-orca',
+    new URL('../assets/notify.png', import.meta.url)
+  )
+  stopNotifier = () => notifier.dispose()
 
   // ---------- secrets, setup, accounts ----------
 
@@ -184,7 +199,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     const shown: LoginApp[] = []
     for (const a of list) shown.push({ ...a, hasSecret: a.provider === 'outlook' || !!(await getSecret(appSecretKey(a.id))) })
     const colors = await colorMap()
-    return { accounts: (await accounts()).map((a) => (colors[a.id] ? { ...a, color: colors[a.id] } : a)), apps: shown }
+    const notify = await notifyMap()
+    return {
+      accounts: (await accounts()).map((a) => ({ ...a, ...(colors[a.id] ? { color: colors[a.id] } : {}), ...(notify[a.id] ? { notify: true } : {}) })),
+      apps: shown
+    }
+  }
+
+  /** The mailboxes whose new mail shows a notification (none at first). */
+  async function notifyMap(): Promise<Record<string, boolean>> {
+    const v = await orca.storage.get(NOTIFY_KEY)
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as unknown as Record<string, boolean>) : {}
   }
 
   /** Chosen dot colours, by mailbox; kept apart from the mailbox so a new sign-in keeps it. */
@@ -462,6 +487,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       delete colors[accountId]
       await orca.storage.set(COLORS_KEY, colors as unknown as never)
     }
+    const notify = await notifyMap()
+    if (notify[accountId]) {
+      delete notify[accountId]
+      await orca.storage.set(NOTIFY_KEY, notify as unknown as never)
+    }
     if (inbox) {
       inbox = { ...inbox, boxes: inbox.boxes.filter((b) => b.accountId !== accountId) }
       void persist()
@@ -558,8 +588,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       try {
         await hydrate()
         const list = await accounts()
+        const before = inbox
         const boxes = await Promise.all(list.map((a) => loadBox(a, inbox?.boxes.find((b) => b.accountId === a.id))))
         inbox = applyChanges({ boxes, loadedAt: Date.now() }, changes)
+        announce(before, inbox, list).catch((e: Error) => log(`notifications: ${e.message}`))
         failures = 0
         nextBackground = Date.now() + BACKGROUND_MS
         void persist()
@@ -573,6 +605,61 @@ export default function activate(orca: OrcaWorkerApi): void {
     loading = mine
     return loading
   }
+
+  /**
+   * New mail since the last reload, for the mailboxes with notifications on: unread, not seen in
+   * the last copy, and not older than its newest row (older pages are not news). A mailbox seen
+   * for the first time only sets the baseline. More than 3 at once become one summary.
+   */
+  async function announce(before: InboxData | null, after: InboxData, list: Account[]): Promise<void> {
+    if (!before) return
+    const on = await notifyMap()
+    for (const box of after.boxes) {
+      if (!on[box.accountId] || box.error) continue
+      const old = before.boxes.find((b) => b.accountId === box.accountId)
+      if (!old || old.error) continue
+      const seen = new Set(old.mails.map((m) => m.id))
+      const newest = Math.max(0, ...old.mails.map((m) => m.date))
+      const fresh = box.mails.filter((m) => m.unread && !seen.has(m.id) && m.date >= newest).sort((a, b) => a.date - b.date)
+      if (!fresh.length) continue
+      const account = list.find((a) => a.id === box.accountId)
+      const where = account?.email ?? ''
+      if (fresh.length > 3) {
+        await notifier.show({
+          title: `${fresh.length} new mails`,
+          subtitle: where,
+          body: fresh
+            .slice(-3)
+            .reverse()
+            .map((m) => `${m.from.name || m.from.email}: ${m.subject || '(no subject)'}`)
+            .join(' · '),
+          target: { accountId: box.accountId },
+          group: box.accountId
+        })
+        continue
+      }
+      for (const m of fresh)
+        await notifier.show({
+          title: m.from.name || m.from.email || 'New mail',
+          subtitle: m.subject || '(no subject)',
+          body: m.snippet || where,
+          target: { accountId: box.accountId, id: m.id },
+          group: `${box.accountId}:${m.id}`
+        })
+    }
+  }
+
+  orca.panels.handle('account.notify', async ({ accountId, on }) => {
+    await accountOf(accountId)
+    const map = await notifyMap()
+    if (on) map[accountId] = true
+    else delete map[accountId]
+    await orca.storage.set(NOTIFY_KEY, map as unknown as never)
+    orca.panels.post('accounts.changed', { at: Date.now() })
+    return state()
+  })
+
+  orca.panels.handle('notify.pending', () => ({ target: notifier.takePending() as { accountId: string; id?: string } | null }))
 
   /** A reload behind the kept copy: one at a time for every panel, slower after failures. */
   function background(): void {

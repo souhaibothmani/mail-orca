@@ -884,3 +884,31 @@ test('images of a mail: a web image downloaded once, and cid: images from Gmail 
   }
   await worker.deactivate()
 })
+
+test('new mail notifies only for the mailboxes switched on, after a first baseline', async () => {
+  const { api, host, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  // Off by default: a new mail in Gmail shows nothing.
+  api.gmail.unshift({ id: 'g5', threadId: 'gt5', labelIds: ['INBOX', 'UNREAD'], snippet: 'first', internalDate: '5000', from: 'Zoe <zoe@q.io>', subject: 'Hello' })
+  await worker.request('inbox.load', { fresh: true })
+  assert.equal(host.callsOf('notifications.show').length, 0)
+
+  let st = await worker.request('account.notify', { accountId: 'gmail:me@gmail.com', on: true })
+  assert.equal(st.accounts.find((a) => a.id === 'gmail:me@gmail.com')?.notify, true)
+  assert.equal(st.accounts.find((a) => a.id === 'outlook:me@outlook.com')?.notify, undefined)
+  api.gmail.unshift({ id: 'g6', threadId: 'gt6', labelIds: ['INBOX', 'UNREAD'], snippet: 'are you free?', internalDate: '6000', from: 'Ivy Chen <ivy@north.test>', subject: 'Call' })
+  // Outlook is off: its new mail stays quiet.
+  api.outlook.unshift({ id: 'o9', conversationId: 'oc9', from: { emailAddress: { name: 'Bo', address: 'bo@b.io' } }, subject: 'Quiet', bodyPreview: 'x', receivedDateTime: new Date(7000).toISOString(), isRead: false, hasAttachments: false })
+  await worker.request('inbox.load', { fresh: true })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Ivy Chen · Call', body: 'are you free?' }])
+  assert.deepEqual((await worker.request('notify.pending')).target, { accountId: 'gmail:me@gmail.com', id: 'g6' })
+
+  // Read mail and mail already seen are not news; muting stops it.
+  await worker.request('inbox.load', { fresh: true })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  st = await worker.request('account.notify', { accountId: 'gmail:me@gmail.com', on: false })
+  assert.equal(st.accounts.find((a) => a.id === 'gmail:me@gmail.com')?.notify, undefined)
+  await worker.deactivate()
+})

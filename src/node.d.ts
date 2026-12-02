@@ -72,3 +72,25 @@ type NodeGet = (
 declare module 'node:https' {
   export const get: NodeGet
 }
+
+declare module 'node:fs' {
+  export const constants: { X_OK: number }
+  export const promises: { access(path: string, mode: number): Promise<void> }
+}
+
+declare module 'node:url' {
+  export function fileURLToPath(url: URL | string): string
+}
+
+declare module 'node:child_process' {
+  export function spawn(
+    file: string,
+    args: string[],
+    options: { stdio: ['ignore', 'pipe', 'ignore'] }
+  ): {
+    stdout: { on(event: 'data', listener: (chunk: Uint8Array) => void): void } | null
+    on(event: 'error', listener: (error: Error) => void): void
+    on(event: 'close', listener: () => void): void
+    kill(): void
+  }
+}
