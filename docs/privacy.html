@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Orca Mail – Privacy policy</title>
+    <style>
+      body { margin: 0; background: #1b1b1b; color: #e8e8e8; font: 16px/1.6 -apple-system, system-ui, sans-serif; }
+      main { max-width: 720px; margin: 0 auto; padding: 48px 20px; }
+      a { color: #7aa2ff; }
+      h1 { margin-top: 0; }
+      h2 { margin-top: 32px; font-size: 18px; }
+      .muted { color: #9a9a9a; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Privacy policy</h1>
+      <p class="muted">Orca Mail · last updated 2 December 2026</p>
+
+      <h2>What Orca Mail is</h2>
+      <p>
+        Orca Mail is a plugin that runs inside the Orca app on your own computer. It shows the mailboxes you
+        connect and lets you read, archive, reply to and draft mail. It has no server of its own.
+      </p>
+
+      <h2>What data it uses</h2>
+      <p>
+        When you connect a Google account, Orca Mail asks for the Gmail scope
+        <code>https://www.googleapis.com/auth/gmail.modify</code> and your basic profile (email address and
+        name). With them it reads the messages in your inbox, marks them read or unread, archives them, sends
+        the replies and messages you write, and saves your drafts. For a Microsoft account it uses the
+        equivalent Microsoft Graph permissions (Mail.ReadWrite, Mail.Send, User.Read).
+      </p>
+
+      <h2>Where the data goes</h2>
+      <ul>
+        <li>Mail is fetched directly from Google or Microsoft to your computer and shown in Orca. It is not sent to any other server.</li>
+        <li>The sign-in (refresh token) is stored in your computer's keychain. A short list of recent inbox rows and of people you exchanged mail with is stored in the plugin's local storage, so the inbox shows at once. Nothing of this leaves your computer.</li>
+        <li>Images inside a mail are downloaded by the plugin from the address the sender put in the mail, so they can be shown.</li>
+        <li>Orca Mail has no analytics, no advertising and no tracking. Its authors never see your data.</li>
+      </ul>
+
+      <h2>Google user data</h2>
+      <p>
+        Orca Mail's use and transfer of information received from Google APIs adheres to the
+        <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+        including the Limited Use requirements. Google user data is used only to provide the features you see
+        in the plugin, is not sold, is not used for advertising, and is not transferred to anyone.
+      </p>
+
+      <h2>Removing your data</h2>
+      <p>
+        Remove a mailbox in Orca Mail (Mailboxes → Remove) to delete its sign-in and its stored rows from your
+        computer. You can also revoke the access at any time in your Google account
+        (<a href="https://myaccount.google.com/permissions">myaccount.google.com/permissions</a>) or Microsoft
+        account (<a href="https://account.live.com/consent/Manage">account.live.com/consent/Manage</a>).
+      </p>
+
+      <h2>Contact</h2>
+      <p>Questions about this policy: <a href="https://github.com/souhaibothmani/mail-orca/issues">open an issue on GitHub</a>.</p>
+    </main>
+  </body>
+</html>
