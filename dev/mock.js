@@ -38,7 +38,7 @@ const data = {
   ]
 }
 const full = (row) => ({ ...row, to: [{ name: 'Sam Rivers', email: row.accountId.split(':')[1] }], cc: [], replyTo: [],
-  html: row.id === 'g1' ? '<div style="font-family:Arial"><p>Hi Sam,</p><p>attached the draft numbers for the <b>Q1 plan</b>. Can you check the second tab before Thursday?</p><p><a href="https://example.com/sheet">Open the sheet</a></p><img src="https://tracker.test/p.gif"><script>alert(1)</script><p onclick="x()">Thanks,<br>Nora</p></div>' : null,
+  html: row.id === 'g1' ? '<div style="font-family:Arial"><p>Hi Sam,</p><p>attached the draft numbers for the <b>Q1 plan</b>. Can you check the second tab before Thursday?</p><p><a href="https://example.com/sheet">Open the sheet</a></p><img src="https://cdn.test/logo.png" width="120" height="40" alt="Acme"> <img src="cid:sig@acme" width="40" height="40"><script>alert(1)</script><p onclick="x()">Thanks,<br>Nora</p></div>' : null,
   text: row.id === 'g1' ? null : `${row.snippet}\n\nMore at https://example.com/info\n\n— ${row.from.name}`,
   messageId: null, references: null, files: row.attachments ? [{ name: 'q1-plan.xlsx', size: 48211 }] : [] })
 const handlers = {}
@@ -54,6 +54,8 @@ const answers = {
   'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
   'app.save': (p) => { window.__appSaved = p; return state },
   'app.remove': () => state,
+  // A 2x2 blue PNG for every image, after a short wait as a real download would take.
+  'mail.image': async () => { await new Promise((r) => setTimeout(r, 50)); return { data: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNkYPjPwMDAxMAAAA0eAQOaQ5ToAAAAAElFTkSuQmCC' } },
   'applemail.accounts': () => ({ accounts: [{ name: 'Outlook', emails: ['sam.rivers@example.net'], enabled: true }, { name: 'iCloud', emails: ['sam@example.icloud.test'], enabled: false }] }),
   'applemail.add': (r) => { state.accounts.push({ id: 'applemail:' + r.email, provider: 'applemail', appId: '', email: r.email, name: '', mailAccount: r.name, storedIn: 'storage' }); return state },
   'people.suggest': (q) => {

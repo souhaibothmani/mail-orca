@@ -173,6 +173,9 @@ test('a raw message: nested multipart, base64 and quoted-printable bodies, chars
   assert.deepEqual(M.parseAddresses(p.headers.from), [{ name: 'Élise', email: 'e@x.fr' }])
   assert.equal(p.text, 'Café crème, soft break')
   assert.equal(p.html, '<p>Ciao <b>Élise</b></p>')
+  assert.deepEqual(p.inline, {})
+  const rel = M.parseMessage('Content-Type: multipart/related; boundary=r\r\n\r\n--r\r\nContent-Type: text/html\r\n\r\n<img src="cid:logo@x">\r\n--r\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--r--', { inline: true })
+  assert.deepEqual(rel.inline, { 'logo@x': { type: 'image/png', base64: 'iVBORw0KGgo=', size: 8 } })
   assert.deepEqual(p.files, [
     { name: 'offerta é.pdf', size: 5 },
     { name: 'message.eml', size: 'Subject: forwarded\r\n\r\nold'.length }

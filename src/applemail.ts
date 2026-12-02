@@ -275,6 +275,12 @@ export function appleMail(accountId: string, account: string, me: Person, runner
       })
     },
     // Mail's own search over AppleScript is slow; the people already seen are enough here.
-    searchPeople: async () => []
+    searchPeople: async () => [],
+    async inlineImages(id, cap) {
+      const r = await call<{ source: string }>(SCRIPTS.get, { id })
+      const out: Record<string, string> = {}
+      for (const [cid, img] of Object.entries(parseMessage(r.source, { inline: true }).inline)) if (img.size <= cap) out[cid] = img.base64
+      return out
+    }
   }
 }

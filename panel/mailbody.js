@@ -48,6 +48,12 @@ export function safeHref(url) {
   return s === 'http' || s === 'https' || s === 'mailto' ? clean : null
 }
 
+/** An image the worker can fetch: a public http(s) address, or cid: (inside the mail). */
+function remoteImage(url) {
+  const { clean, scheme: s } = scheme(url)
+  return s === 'http' || s === 'https' || s === 'cid' ? clean : null
+}
+
 function safeImage(url) {
   const { clean } = scheme(url)
   return /^data:image\/(png|gif|jpe?g|webp|bmp);/i.test(clean) ? clean : null
@@ -76,9 +82,12 @@ function copy(node, doc) {
     if (href) el.setAttribute('href', href)
   }
   if (name === 'img') {
-    const src = safeImage(node.getAttribute('src') || '')
-    // Remote images are not loaded: the frame has no network, and loading them tells the sender.
+    const raw = node.getAttribute('src') || ''
+    const src = safeImage(raw)
+    const later = remoteImage(raw)
     if (src) el.setAttribute('src', src)
+    // A web or cid: image: the frame has no network, so the worker fetches it (see loadImages).
+    else if (later) el.dataset.src = later
     else el.className = 'no-img'
   }
   el.append(...kids())
@@ -128,13 +137,41 @@ const SHEET =
   '.sheet img{max-width:100%;height:auto}.sheet img.no-img{display:none}.sheet a{color:#1a5fd1;cursor:pointer}' +
   '.sheet table{max-width:100%}.sheet pre{white-space:pre-wrap}'
 
+/** Images fetched for one mail, at most. */
+const MAX_IMAGES = 80
+
+/**
+ * Asks for the mail's web and cid: images, 4 at a time, and shows each one that comes back as a
+ * safe data:image URL. An image that does not come is hidden, as before.
+ */
+function loadImages(sheet, loadImage) {
+  const waiting = [...sheet.querySelectorAll('img[data-src]')]
+  for (const img of waiting.slice(MAX_IMAGES)) img.className = 'no-img'
+  const queue = waiting.slice(0, MAX_IMAGES)
+  const next = async () => {
+    for (let img = queue.shift(); img; img = queue.shift()) {
+      const data = await loadImage(img.dataset.src).catch(() => null)
+      const ok = data && safeImage(data)
+      if (ok) img.setAttribute('src', ok)
+      else img.className = 'no-img'
+      delete img.dataset.src
+    }
+  }
+  // One tick later: the caller first keeps the element it gets back, and the loader may check it.
+  queueMicrotask(() => {
+    for (let i = 0; i < 4; i++) void next()
+  })
+}
+
 /**
  * The element that shows a mail. `onLink(url)` gets every clicked link that passed the checks
- * (http, https, mailto); every click on a link is stopped, whatever it points to.
+ * (http, https, mailto); every click on a link is stopped, whatever it points to. `loadImage(src)`,
+ * when given, answers a data:image URL for a web or cid: image (or null).
  * @param {{ html: string | null, text: string | null }} mail
  * @param {(url: string) => void} onLink
+ * @param {(src: string) => Promise<string | null>} [loadImage]
  */
-export function mailBody(mail, onLink) {
+export function mailBody(mail, onLink, loadImage) {
   const onClick = (e) => {
     const link = e.composedPath().find((n) => n && n.nodeType === 1 && (n.localName === 'a' || n.localName === 'area'))
     if (!link) return
@@ -165,6 +202,8 @@ export function mailBody(mail, onLink) {
   sheet.className = 'sheet'
   sheet.append(content)
   root.append(base, own, sheet)
+  if (loadImage) loadImages(sheet, loadImage)
+  else for (const img of sheet.querySelectorAll('img[data-src]')) img.className = 'no-img'
   root.addEventListener('click', onClick, true)
   box.append(host)
   return box

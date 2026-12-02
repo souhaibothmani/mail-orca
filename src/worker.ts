@@ -6,11 +6,12 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refreshTokens } from './oauth'
 import type { Flow, Listener, OAuthApp, OAuthProvider, Tokens } from './oauth'
 import { formatPerson, replyRecipients, replySubject, splitRecipients } from './mime'
+import { MAX_IMAGE_BYTES, fetchImage, toDataUrl } from './images'
 import { remember, score, suggest } from './people'
 import type { Index } from './people'
 import { appleMail, listMailAccounts, osascriptRunner } from './applemail'
 import type { Runner } from './applemail'
-import { call, gmail, outlook } from './providers'
+import { call, cidOf, gmail, outlook } from './providers'
 import type { MailApi } from './providers'
 import type {
   Account,
@@ -738,6 +739,73 @@ export default function activate(orca: OrcaWorkerApi): void {
     await orca.storage.set(COLORS_KEY, colors as unknown as never)
     orca.panels.post('accounts.changed', { at: Date.now() })
     return state()
+  })
+
+  /**
+   * Images already asked for, by address (web) or mail and Content-ID (cid:). The promise is kept,
+   * so the same image asked many times at once is fetched once. A "not now" answer is forgotten,
+   * so it is tried again next time. Bounded by count and size.
+   */
+  const images = new Map<string, Promise<string | null>>()
+  const imageSize = new Map<string, number>()
+  let imageBytes = 0
+  const IMAGE_CACHE_BYTES = 40 * 1024 * 1024
+  const keep = (key: string, data: string | null) => {
+    // Pushed out while it was on its way: nothing to count.
+    if (!images.has(key)) return
+    imageSize.set(key, data?.length ?? 0)
+    imageBytes += data?.length ?? 0
+    for (const k of images.keys()) {
+      if (imageBytes <= IMAGE_CACHE_BYTES && images.size <= 500) break
+      images.delete(k)
+      imageBytes -= imageSize.get(k) ?? 0
+      imageSize.delete(k)
+    }
+  }
+  /** The cid: images of recent mails, fetched once per mail. */
+  const inlineByMail = new Map<string, Promise<Record<string, string>>>()
+
+  orca.panels.handle('mail.image', async ({ accountId, id, src }) => {
+    const account = await accountOf(accountId)
+    const clean = src.trim()
+    const isCid = /^cid:/i.test(clean)
+    const key = isCid ? `${accountId}\n${id}\n${clean.toLowerCase()}` : clean
+    let pending = images.get(key)
+    if (!pending) {
+      pending = (async (): Promise<string | null> => {
+        if (isCid) {
+          const mailKey = `${accountId}\n${id}`
+          let all = inlineByMail.get(mailKey)
+          if (!all) {
+            all = apiFor(account).inlineImages(id, MAX_IMAGE_BYTES)
+            inlineByMail.set(mailKey, all)
+            // A few mails only: their images are held whole until the next mails push them out.
+            if (inlineByMail.size > 4) inlineByMail.delete(inlineByMail.keys().next().value as string)
+            // A failed read is tried again next time.
+            all.catch(() => inlineByMail.delete(mailKey))
+          }
+          let cid = clean.slice(4)
+          try {
+            cid = decodeURIComponent(cid)
+          } catch {}
+          const found = (await all)[cidOf(cid)]
+          const data = found ? toDataUrl(Buffer.from(found, 'base64')) : null
+          keep(key, data)
+          return data
+        }
+        if (!/^https?:/i.test(clean)) {
+          keep(key, null)
+          return null
+        }
+        const r = await fetchImage(clean)
+        if (r.final) keep(key, r.data)
+        else images.delete(key)
+        return r.data
+      })()
+      images.set(key, pending)
+      pending.catch(() => images.delete(key))
+    }
+    return { data: await pending.catch(() => null) }
   })
 
   /** What a reply starts with: who it goes to and its subject. The panel fills its fields with it. */

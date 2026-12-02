@@ -24,11 +24,16 @@ const attacks = {
   iframe: `<iframe srcdoc="<script>parent.__pwned=10</script>"></iframe>`,
   dataHtml: `<a href="data:text/html,<script>alert(1)</script>" ${big}>x</a>`,
   noscriptTrick: `<noscript><p title="</noscript><img src=x onerror=window.__pwned=12>"></noscript>`,
-  template: `<template><img src=x onerror="window.__pwned=13"></template>`
+  template: `<template><img src=x onerror="window.__pwned=13"></template>`,
+  imgLoaderHtml: `<img src="https://x.test/evil-html.png" ${big}>`,
+  imgLoaderSvg: `<img src="https://x.test/evil-svg.png" ${big}>`,
+  imgLoaderJs: `<img src="cid:evil-js" ${big}>`,
+  imgJsSrc: `<img src="java&#9;script:window.__pwned=14" ${big}>`
 }
 for (const [name, html] of Object.entries(attacks)) {
   await p.evaluate(() => { window.__pwned = 0; window.opened = [] })
   const kept = await p.evaluate((x) => window.show(x), html)
+  await p.waitForTimeout(100)
   await p.mouse.click(150, 260)
   await p.waitForTimeout(150)
   const pwned = await p.evaluate(() => window.__pwned)
@@ -49,6 +54,11 @@ for (const [name, html] of Object.entries(attacks)) {
   if (bad.length) fail(`${name}: kept ${bad.join(', ')} in ${kept}`)
   if (p.url() !== url) { fail(`${name}: navigated to ${p.url()}`); await p.goto(url); await p.waitForFunction(() => window.ready) }
 }
+// A good web image comes back as a data:image and is shown.
+await p.evaluate(() => window.show('<img src="https://x.test/logo.png" width="10" height="10">'))
+await p.waitForTimeout(100)
+const shown = await p.evaluate(() => document.querySelector('.mail-host').shadowRoot.querySelector('img')?.getAttribute('src') || '')
+if (!shown.startsWith('data:image/png')) fail(`good image: src is ${shown}`)
 // CSS: the mail cannot cover the panel, even with !important on :host.
 await p.evaluate(() => window.show('<style>:host{position:fixed!important;inset:0!important;transform:none!important;contain:none!important;z-index:99999!important;width:auto!important;height:auto!important} .x{position:fixed;inset:0;background:red}</style><p class="x">FAKE</p>'))
 const box = await p.evaluate(() => JSON.stringify(document.querySelector('.mail-html').getBoundingClientRect()))
@@ -59,6 +69,6 @@ await p.evaluate(() => window.show('<a href="https://example.com/x" style="displ
 await p.mouse.click(150, 260)
 const opened = await p.evaluate(() => window.opened)
 if (opened[0] !== 'https://example.com/x' || p.url() !== url) fail(`safe link: opened ${JSON.stringify(opened)}, page ${p.url()}`)
-console.log(failed ? `${failed} failed` : `all ${Object.keys(attacks).length + 2} checks passed`)
+console.log(failed ? `${failed} failed` : `all ${Object.keys(attacks).length + 3} checks passed`)
 await b.close()
 process.exitCode = failed ? 1 : 0

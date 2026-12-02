@@ -6,6 +6,7 @@ interface Buffer extends Uint8Array {
 declare const Buffer: {
   from(data: string | Uint8Array, encoding?: 'utf8' | 'base64' | 'latin1'): Buffer
   byteLength(data: string): number
+  concat(chunks: Uint8Array[]): Buffer
 }
 
 declare module 'node:crypto' {
@@ -29,6 +30,7 @@ declare module 'node:http' {
     unref(): Server
   }
   export function createServer(handler: (req: IncomingMessage, res: ServerResponse) => void): Server
+  export const get: NodeGet
 }
 
 declare module 'node:child_process' {
@@ -41,3 +43,32 @@ declare module 'node:child_process' {
 }
 
 declare const process: { platform: string }
+
+declare module 'node:dns' {
+  export const promises: { lookup(host: string, options: { all: true }): Promise<{ address: string; family: number }[]> }
+}
+
+interface NodeIncoming {
+  statusCode?: number
+  headers: Record<string, string | string[] | undefined>
+  on(event: 'data', listener: (chunk: Uint8Array) => void): void
+  on(event: 'end' | 'error' | 'close', listener: () => void): void
+  resume(): void
+  destroy(): void
+}
+
+interface NodeClientRequest {
+  on(event: 'timeout', listener: () => void): void
+  on(event: 'error', listener: (error: Error) => void): void
+  destroy(error?: Error): void
+}
+
+type NodeGet = (
+  url: URL,
+  options: { lookup: unknown; timeout: number; headers: Record<string, string> },
+  done: (res: NodeIncoming) => void
+) => NodeClientRequest
+
+declare module 'node:https' {
+  export const get: NodeGet
+}

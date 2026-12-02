@@ -438,7 +438,20 @@ function onMailLink(href) {
   render()
 }
 
-const buildBody = (mail) => mailBody(mail, onMailLink)
+/**
+ * Web and cid: images of a mail: the worker fetches them (the panel frame has no network). Once
+ * another mail is open, this one's images are no longer asked for; Reply and back keeps them.
+ */
+function buildBody(mail) {
+  const el = mailBody(mail, onMailLink, (src) =>
+    S.bodyEl !== el
+      ? Promise.resolve(null)
+      : request('mail.image', { accountId: mail.accountId, id: mail.id, src })
+          .then((a) => a.data)
+          .catch(() => null)
+  )
+  return el
+}
 
 // ---------- pieces ----------
 

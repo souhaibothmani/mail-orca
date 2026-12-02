@@ -8,7 +8,11 @@ Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailb
    **Load older mail** goes further back. The pencil starts a new mail.
 2. **Mail**: sender, To, Cc, date, the mailbox it is in, then the mail. **Reply**, **Reply all**,
    mark as unread, archive. Opening a mail marks it read, here and in Gmail or Outlook. Links open in
-   your browser. Attachments are listed by name and size (download them in Gmail or Outlook).
+   your browser. Images always show: the worker downloads web images and reads the ones
+   inside the mail (`cid:`). Only real PNG, JPEG, GIF, WebP or BMP up to 700 KB, at most 80 per
+   mail, and never from this machine or the local network: every address a name resolves to is
+   checked when the connection is made. Loading web images tells the sender that the mail was
+   opened, as in most mail apps. Attachments are listed by name and size (download them in Gmail or Outlook).
 3. **Compose**: From (for a new mail), To, Cc, Subject, the text. From the 4th letter in To or Cc,
    a list suggests people: at once from everyone seen in your inboxes, on mails you opened, and
    people you wrote to; a moment later also from the mailbox's own search (Gmail search, Outlook
@@ -124,8 +128,11 @@ open the panel.
   frame, coloured from the `--orca-*` theme variables. The frame has no network; it asks the worker.
 - `panel/mailbody.js`: an HTML mail is rebuilt from an allowlist (plain HTML text and table
   elements, no SVG or MathML, no handlers, links only to http(s) and mailto) and drawn on a white
-  sheet in a shadow root, inside a wrapper that keeps even fixed elements in its box. Remote
-  images are not loaded (the frame has no network, and loading them would tell the sender).
+  sheet in a shadow root, inside a wrapper that keeps even fixed elements in its box. Images are
+  asked from the worker one by one (`mail.image`) and shown only as `data:image/...` URLs.
+- `src/images.ts`: downloads web images for the panel with node:http(s) and a guarded DNS lookup
+  (a public name that resolves to a private address is refused, also after a redirect), type
+  taken from the bytes (no SVG or HTML), size capped while reading.
 - `panel/logic.js`: order, unread counts, dates.
 - `src/worker.ts`: the only part that calls Google and Microsoft. It runs on the machine where the
   Orca app runs (your desktop), not on an SSH host.

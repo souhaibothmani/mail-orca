@@ -22,7 +22,15 @@ export interface MailApi {
   send(mail: Send, draft: boolean): Promise<void>
   /** People on the mails the mailbox's own search finds for `query` (from, to, cc). */
   searchPeople(query: string): Promise<Person[]>
+  /**
+   * The images inside a mail, by Content-ID (no < >), each at most `cap` bytes; fetched together,
+   * once per mail, as a newsletter may hold many.
+   */
+  inlineImages(id: string, cap: number): Promise<Record<string, string>>
 }
+
+/** A Content-ID as compared: no angle brackets, no spaces. */
+export const cidOf = (value: string | null | undefined) => (value ?? '').replace(/^\s*<|>\s*$/g, '').trim()
 
 /** At most `n` calls at once: Gmail counts calls per second per user. */
 async function pool<T, R>(items: T[], n: number, work: (item: T) => Promise<R>): Promise<R[]> {
@@ -181,6 +189,26 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
         http<GMessage>('GET', `${GMAIL}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc`).catch(() => null)
       )
       return heads.flatMap((m) => (m ? ['From', 'To', 'Cc'].flatMap((h) => parseAddresses(header(m, h))) : []))
+    },
+    async inlineImages(id, cap) {
+      const m = await http<GMessage>('GET', `${GMAIL}/messages/${id}?format=full`)
+      const parts: { cid: string; part: GPart }[] = []
+      const walk = (p: GPart | undefined) => {
+        if (!p) return
+        const pid = p.headers?.find((h) => h.name.toLowerCase() === 'content-id')?.value
+        // Any type: some senders mark images application/octet-stream; the bytes decide later.
+        if (pid && (p.body?.size ?? 0) <= cap) parts.push({ cid: cidOf(pid), part: p })
+        for (const c of p.parts ?? []) walk(c)
+      }
+      walk(m.payload)
+      const out: Record<string, string> = {}
+      await pool(parts, 4, async ({ cid, part }) => {
+        let data = part.body?.data
+        // A failure fails the whole read: the worker forgets it and tries again next time.
+        if (!data && part.body?.attachmentId) data = (await http<{ data?: string }>('GET', `${GMAIL}/messages/${id}/attachments/${part.body.attachmentId}`)).data
+        if (data) out[cid] = data.replace(/-/g, '+').replace(/_/g, '/')
+      })
+      return out
     }
   }
 }
@@ -290,6 +318,21 @@ export function outlook(accountId: string, http: Http): MailApi {
       const q = encodeURIComponent(`"${query.replace(/["\\]/g, ' ')}"`)
       const page = await http<{ value?: GraphMessage[] }>('GET', `${GRAPH}/messages?$search=${q}&$top=15&$select=from,toRecipients,ccRecipients`)
       return (page.value ?? []).flatMap((m) => [person(m.from), ...(m.toRecipients ?? []).map(person), ...(m.ccRecipients ?? []).map(person)])
+    },
+    async inlineImages(id, cap) {
+      // contentId and contentBytes belong to fileAttachment: the list selects base fields only,
+      // then each small inline attachment is read whole.
+      const list = await http<{ value?: { id: string; isInline?: boolean; size?: number }[] }>(
+        'GET',
+        `${msg(id)}/attachments?$select=id,isInline,size`
+      )
+      const small = (list.value ?? []).filter((a) => a.isInline && (a.size ?? 0) <= cap * 1.4 + 2048)
+      const out: Record<string, string> = {}
+      await pool(small, 4, async (a) => {
+        const one = await http<{ contentId?: string; contentBytes?: string }>('GET', `${msg(id)}/attachments/${encodeURIComponent(a.id)}`).catch(() => null)
+        if (one?.contentId && one.contentBytes) out[cidOf(one.contentId)] = one.contentBytes
+      })
+      return out
     }
   }
 }

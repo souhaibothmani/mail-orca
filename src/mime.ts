@@ -211,6 +211,8 @@ export type Parsed = {
   html: string | null
   text: string | null
   files: { name: string; size: number }[]
+  /** Parts inside the mail by Content-ID (no < >), for cid: images; only when asked for. */
+  inline: Record<string, { type: string; base64: string; size: number }>
 }
 
 /** Head and body of a message or part; folded header lines joined. */
@@ -303,9 +305,9 @@ function partBody(body: string, encoding: string, charset: string | null): { byt
  * A whole raw message: its headers, the best HTML and plain text bodies, and the attached files.
  * Multipart is walked to any depth; an attached message (message/rfc822) is listed as a file.
  */
-export function parseMessage(raw: string): Parsed {
+export function parseMessage(raw: string, options: { inline?: boolean } = {}): Parsed {
   const top = splitPart(raw)
-  const out: Parsed = { headers: top.headers, html: null, text: null, files: [] }
+  const out: Parsed = { headers: top.headers, html: null, text: null, files: [], inline: {} }
   const walk = (part: { headers: Record<string, string>; body: string }, depth: number) => {
     const ct = part.headers['content-type'] ?? 'text/plain'
     const type = ct.split(';')[0].trim().toLowerCase()
@@ -325,6 +327,9 @@ export function parseMessage(raw: string): Parsed {
     const rawName = headerParam(disposition, 'filename') ?? headerParam(ct, 'name')
     const body = partBody(part.body, part.headers['content-transfer-encoding'] ?? '7bit', headerParam(ct, 'charset'))
     const size = body.bytes ? body.bytes.length : Buffer.byteLength(body.text)
+    const cid = (part.headers['content-id'] ?? '').replace(/^\s*<|>\s*$/g, '').trim()
+    // Any type: some senders mark images application/octet-stream; the bytes decide later.
+    if (options.inline && cid && body.bytes) out.inline[cid] = { type, base64: Buffer.from(body.bytes).toString('base64'), size: body.bytes.length }
     const attached = /^\s*attachment/i.test(disposition) || type === 'message/rfc822'
     if (rawName || attached) {
       out.files.push({ name: rawName ? decodeHeader(rawName) : type === 'message/rfc822' ? 'message.eml' : 'file', size })

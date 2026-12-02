@@ -15,7 +15,13 @@
       window.opened = []
       window.show = (html) => {
         const out = document.getElementById('out')
-        out.replaceChildren(mailBody({ html, text: null }, (url) => window.opened.push(url)))
+        // A loader as the worker would be, except that it also tries to hand back bad data.
+        const loader = async (src) =>
+          src.includes('evil-html') ? 'data:text/html,<script>parent.__pwned=50<\/script>'
+          : src.includes('evil-svg') ? 'data:image/svg+xml,<svg onload="parent.__pwned=51"/>'
+          : src.includes('evil-js') ? 'javascript:parent.__pwned=52'
+          : 'data:image/png;base64,iVBORw0KGgo='
+        out.replaceChildren(mailBody({ html, text: null }, (url) => window.opened.push(url), loader))
         const sheet = out.querySelector('.mail-host').shadowRoot.querySelector('.sheet')
         return sheet.innerHTML
       }

@@ -42,6 +42,11 @@ declare module 'orca' {
     'people.suggest': { input: { accountId: string; query: string; remote: boolean; exclude: string[] }; output: { people: Person[] } }
     /** The colour of a mailbox's dot; null goes back to the automatic one. */
     'account.color': { input: { accountId: string; color: string | null }; output: AccountsState }
+    /**
+     * One image of an open mail, as a data: URL the panel can show (its frame has no network):
+     * an http(s) address the worker downloads, or a cid: image inside the mail. null = not shown.
+     */
+    'mail.image': { input: MailRef & { src: string }; output: { data: string | null } }
     /** Sends now, or saves in the mailbox's real Drafts folder (`draft: true`). */
     'mail.send': { input: Outgoing; output: { ok: true } }
   }

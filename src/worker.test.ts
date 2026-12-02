@@ -13,13 +13,31 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
   let issued = 0
   const expired = new Set<string>()
   const gmail = [
-    { id: 'g1', threadId: 'gt1', labelIds: ['INBOX', 'UNREAD'], snippet: 'Hi &amp; bye', internalDate: '3000', from: 'Ann <ann@a.com>', subject: 'Plan' },
+    {
+      id: 'g1',
+      threadId: 'gt1',
+      labelIds: ['INBOX', 'UNREAD'],
+      snippet: 'Hi &amp; bye',
+      internalDate: '3000',
+      from: 'Ann <ann@a.com>',
+      subject: 'Plan'
+    },
     { id: 'g2', threadId: 'gt2', labelIds: ['INBOX'], snippet: 'old', internalDate: '1000', from: 'bob@b.io', subject: 'Old' }
   ]
   const outlook = [
-    { id: 'o1', conversationId: 'oc1', from: { emailAddress: { name: 'Cy', address: 'cy@c.io' } }, subject: 'Hello', bodyPreview: 'preview', receivedDateTime: new Date(2000).toISOString(), isRead: false, hasAttachments: true }
+    {
+      id: 'o1',
+      conversationId: 'oc1',
+      from: { emailAddress: { name: 'Cy', address: 'cy@c.io' } },
+      subject: 'Hello',
+      bodyPreview: 'preview',
+      receivedDateTime: new Date(2000).toISOString(),
+      isRead: false,
+      hasAttachments: true
+    }
   ]
-  const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
+  const json = (value: unknown, status = 200) =>
+    new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
   const original = globalThis.fetch
   globalThis.fetch = (async (input: string, init?: RequestInit) => {
     const url = String(input)
@@ -35,17 +53,25 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
     calls.push({ method, url, body, auth })
 
     if (url === 'https://oauth2.googleapis.com/token') {
-      if (body.grant_type === 'refresh_token' && options.gmailRevoked) return json({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 400)
+      if (body.grant_type === 'refresh_token' && options.gmailRevoked)
+        return json({ error: 'invalid_grant', error_description: 'Token has been expired or revoked.' }, 400)
       issued += 1
       return json({
         access_token: `ga-${issued}`,
         expires_in: 3600,
-        ...(body.grant_type === 'authorization_code' ? { refresh_token: 'gr', id_token: idToken({ email: 'Me@Gmail.com', name: 'Me G' }) } : {})
+        ...(body.grant_type === 'authorization_code'
+          ? { refresh_token: 'gr', id_token: idToken({ email: 'Me@Gmail.com', name: 'Me G' }) }
+          : {})
       })
     }
     if (url === 'https://login.microsoftonline.com/common/oauth2/v2.0/token') {
       issued += 1
-      return json({ access_token: `ma-${issued}`, refresh_token: `mr-${issued}`, expires_in: 3600, id_token: idToken({ preferred_username: 'me@outlook.com', name: 'Me O' }) })
+      return json({
+        access_token: `ma-${issued}`,
+        refresh_token: `mr-${issued}`,
+        expires_in: 3600,
+        id_token: idToken({ preferred_username: 'me@outlook.com', name: 'Me O' })
+      })
     }
     if (auth && expired.has(auth.slice(7))) return new Response('', { status: 401 })
 
@@ -57,8 +83,11 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
         return json({ messages: q.startsWith('ruben') ? [{ id: 'g1' }] : [] })
       }
       if (path.startsWith('/messages?labelIds=INBOX&labelIds=UNREAD'))
-        return json({ messages: gmail.filter((m) => m.labelIds.includes('INBOX') && m.labelIds.includes('UNREAD')).map((m) => ({ id: m.id })) })
-      if (path.startsWith('/messages?labelIds=INBOX')) return json({ messages: gmail.filter((m) => m.labelIds.includes('INBOX')).map((m) => ({ id: m.id, threadId: m.threadId })) })
+        return json({
+          messages: gmail.filter((m) => m.labelIds.includes('INBOX') && m.labelIds.includes('UNREAD')).map((m) => ({ id: m.id }))
+        })
+      if (path.startsWith('/messages?labelIds=INBOX'))
+        return json({ messages: gmail.filter((m) => m.labelIds.includes('INBOX')).map((m) => ({ id: m.id, threadId: m.threadId })) })
       if (path === '/labels/INBOX') return json({ messagesUnread: gmail.filter((m) => m.labelIds.includes('UNREAD')).length })
       const one = /^\/messages\/([^/?]+)(\?format=(\w+).*)?$/.exec(path)
       if (one && method === 'GET') {
@@ -71,6 +100,25 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
           { name: 'Cc', value: 'Ruben Van Dam <ruben@boi.test>' },
           { name: 'Message-ID', value: `<${m.id}@a.com>` }
         ]
+        if (one[3] === 'full' && m.id === 'g1')
+          return json({
+            id: m.id,
+            threadId: m.threadId,
+            labelIds: m.labelIds,
+            payload: {
+              mimeType: 'multipart/related',
+              headers,
+              parts: [
+                { mimeType: 'text/plain', body: { data: toBase64Url(`Body of ${m.id}`) } },
+                {
+                  mimeType: 'image/jpeg',
+                  filename: 'logo.jpg',
+                  headers: [{ name: 'Content-ID', value: '<logo@boi>' }],
+                  body: { attachmentId: 'att-logo', size: 4 }
+                }
+              ]
+            }
+          })
         return json({
           id: m.id,
           threadId: m.threadId,
@@ -80,6 +128,7 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
           payload: { mimeType: 'text/plain', headers, body: { data: toBase64Url(`Body of ${m.id}`) } }
         })
       }
+      if (path === '/messages/g1/attachments/att-logo') return json({ data: '_9j_4A' }) // ff d8 ff e0: a JPEG start, base64url as Gmail sends it
       const mod = /^\/messages\/([^/]+)\/modify$/.exec(path)
       if (mod) {
         const m = gmail.find((x) => x.id === mod[1])
@@ -96,16 +145,31 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
       if (path.startsWith('/mailFolders/inbox/messages')) return json({ value: outlook })
       if (path.startsWith('/messages?$search=')) {
         calls.at(-1)!.url = decodeURIComponent(url)
-        return json({ value: [{ from: { emailAddress: { name: 'Rubi Lane', address: 'rubi@lane.test' } }, toRecipients: [], ccRecipients: [] }] })
+        return json({
+          value: [{ from: { emailAddress: { name: 'Rubi Lane', address: 'rubi@lane.test' } }, toRecipients: [], ccRecipients: [] }]
+        })
       }
       if (path.startsWith('/mailFolders/inbox?')) return json({ unreadItemCount: outlook.filter((m) => !m.isRead).length })
       const one = /^\/messages\/([^/?]+)(\/(\w+))?/.exec(path)
       if (one) {
         const m = outlook.find((x) => x.id === one[1])
         if (!m) return new Response('', { status: 404 })
-        if (!one[3] && method === 'GET') return json({ ...m, toRecipients: [{ emailAddress: { address: 'me@outlook.com' } }], body: { contentType: 'html', content: '<p>Hi</p>' } })
+        if (!one[3] && method === 'GET')
+          return json({
+            ...m,
+            toRecipients: [{ emailAddress: { address: 'me@outlook.com' } }],
+            body: { contentType: 'html', content: '<p>Hi</p>' }
+          })
         if (!one[3] && method === 'PATCH') return json(Object.assign(m, body))
-        if (one[3] === 'attachments') return json({ value: [{ name: 'a.pdf', size: 10, isInline: false }, { name: 'logo.png', size: 5, isInline: true }] })
+        if (one[3] === 'attachments' && url.includes('/attachments/att-1'))
+          return json({ contentId: '<logo@o>', contentType: 'image/png', contentBytes: 'iVBORw0KGgo=' })
+        if (one[3] === 'attachments')
+          return json({
+            value: [
+              { id: 'att-0', name: 'a.pdf', size: 10, isInline: false },
+              { id: 'att-1', name: 'logo.png', size: 5, isInline: true }
+            ]
+          })
         if (one[3] === 'move') {
           outlook.splice(outlook.indexOf(m), 1)
           return json({ id: 'moved' }, 201)
@@ -170,10 +234,13 @@ test('setup and sign-in: PKCE address, code exchange, refresh token kept in the 
   await assert.rejects(worker.request('app.save', { provider: 'gmail', label: 'X', clientId: 'gid' }), /needs its client secret/)
   const ids = await addApps(worker)
   st = await worker.request('accounts.list')
-  assert.deepEqual(st.apps.map((a) => [a.provider, a.label, a.clientId, a.hasSecret]), [
-    ['gmail', 'Personal', 'gid', true],
-    ['outlook', 'Microsoft', 'mid', true]
-  ])
+  assert.deepEqual(
+    st.apps.map((a) => [a.provider, a.label, a.clientId, a.hasSecret]),
+    [
+      ['gmail', 'Personal', 'gid', true],
+      ['outlook', 'Microsoft', 'mid', true]
+    ]
+  )
   assert.equal(JSON.stringify(st).includes('gsecret'), false, 'the panel never sees the secret')
   assert.equal(host.data().secrets[`app.${ids.gmail}.secret`], 'gsecret')
 
@@ -186,9 +253,18 @@ test('setup and sign-in: PKCE address, code exchange, refresh token kept in the 
   assert.match(u.searchParams.get('redirect_uri') ?? '', /^http:\/\/127\.0\.0\.1:\d+\/$/)
 
   // An address from another sign-in is refused, and the flow stays open for the right one.
-  await assert.rejects(worker.request('account.finish', { flowId, redirect: `${u.searchParams.get('redirect_uri')}?state=nope&code=x` }), /another sign-in/)
-  st = await worker.request('account.finish', { flowId, redirect: `${u.searchParams.get('redirect_uri')}?state=${u.searchParams.get('state')}&code=abc` })
-  assert.deepEqual(st.accounts.map((a) => [a.id, a.email, a.storedIn]), [['gmail:me@gmail.com', 'Me@Gmail.com', 'keychain']])
+  await assert.rejects(
+    worker.request('account.finish', { flowId, redirect: `${u.searchParams.get('redirect_uri')}?state=nope&code=x` }),
+    /another sign-in/
+  )
+  st = await worker.request('account.finish', {
+    flowId,
+    redirect: `${u.searchParams.get('redirect_uri')}?state=${u.searchParams.get('state')}&code=abc`
+  })
+  assert.deepEqual(
+    st.accounts.map((a) => [a.id, a.email, a.storedIn]),
+    [['gmail:me@gmail.com', 'Me@Gmail.com', 'keychain']]
+  )
   assert.equal(host.data().secrets['token.gmail:me@gmail.com'], 'gr')
   const exchange = api.calls.find((c) => c.url.includes('oauth2.googleapis.com'))?.body as Record<string, string>
   assert.equal(exchange.code, 'abc')
@@ -201,12 +277,18 @@ test('all inboxes load together, are kept, and a young copy answers with no call
   const { api, host, worker } = await ready()
   const data = await worker.request('inbox.load', { fresh: true })
   const byId = Object.fromEntries(data.boxes.map((b) => [b.accountId, b]))
-  assert.deepEqual(byId['gmail:me@gmail.com'].mails.map((m) => [m.id, m.unread, m.snippet]), [
-    ['g1', true, 'Hi & bye'],
-    ['g2', false, 'old']
-  ])
+  assert.deepEqual(
+    byId['gmail:me@gmail.com'].mails.map((m) => [m.id, m.unread, m.snippet]),
+    [
+      ['g1', true, 'Hi & bye'],
+      ['g2', false, 'old']
+    ]
+  )
   assert.equal(byId['gmail:me@gmail.com'].unread, 1)
-  assert.deepEqual(byId['outlook:me@outlook.com'].mails.map((m) => [m.id, m.from.email, m.attachments]), [['o1', 'cy@c.io', true]])
+  assert.deepEqual(
+    byId['outlook:me@outlook.com'].mails.map((m) => [m.id, m.from.email, m.attachments]),
+    [['o1', 'cy@c.io', true]]
+  )
   await new Promise((r) => setTimeout(r, 0))
   assert.ok(host.data().storage.inbox, 'kept in storage')
   const before = api.calls.length
@@ -214,11 +296,25 @@ test('all inboxes load together, are kept, and a young copy answers with no call
   assert.equal(api.calls.length, before)
 
   // A second reload asks Gmail only for mails it does not know yet.
-  api.gmail.unshift({ id: 'g0', threadId: 'gt0', labelIds: ['INBOX'], snippet: 'new', internalDate: '4000', from: 'z@z.io', subject: 'New' })
+  api.gmail.unshift({
+    id: 'g0',
+    threadId: 'gt0',
+    labelIds: ['INBOX'],
+    snippet: 'new',
+    internalDate: '4000',
+    from: 'z@z.io',
+    subject: 'New'
+  })
   const again = await worker.request('inbox.load', { fresh: true })
-  const gets = api.calls.slice(before).filter((c) => /\/messages\/g\d\?format=metadata/.test(c.url)).map((c) => c.url.match(/messages\/(g\d)/)?.[1])
+  const gets = api.calls
+    .slice(before)
+    .filter((c) => /\/messages\/g\d\?format=metadata/.test(c.url))
+    .map((c) => c.url.match(/messages\/(g\d)/)?.[1])
   assert.deepEqual(gets, ['g0'])
-  assert.deepEqual(again.boxes.find((b) => b.accountId.startsWith('gmail'))?.mails.map((m) => m.id), ['g0', 'g1', 'g2'])
+  assert.deepEqual(
+    again.boxes.find((b) => b.accountId.startsWith('gmail'))?.mails.map((m) => m.id),
+    ['g0', 'g1', 'g2']
+  )
   await worker.deactivate()
 })
 
@@ -242,7 +338,10 @@ test('open marks read; archive and read state hit the right endpoints and tell t
   assert.deepEqual(worker.posts.filter((p) => p.event === 'mail.changed' && (p.payload as { archived?: boolean }).archived).length, 2)
 
   const kept = await worker.request('inbox.load', {})
-  assert.deepEqual(kept.boxes.flatMap((b) => b.mails.map((m) => m.id)), ['g1'])
+  assert.deepEqual(
+    kept.boxes.flatMap((b) => b.mails.map((m) => m.id)),
+    ['g1']
+  )
   assert.equal(kept.boxes.find((b) => b.accountId.startsWith('gmail'))?.unread, 0)
 
   await worker.request('mail.setRead', { accountId: 'gmail:me@gmail.com', id: 'g1', read: false })
@@ -255,7 +354,15 @@ test('replies: Gmail quotes and threads the original; Outlook uses reply and cre
   const prefill = await worker.request('mail.replyTo', { accountId: 'gmail:me@gmail.com', id: 'g1', all: false })
   assert.deepEqual(prefill, { to: 'Ann <ann@a.com>', cc: '', subject: 'Re: Plan' })
 
-  await worker.request('mail.send', { accountId: 'gmail:me@gmail.com', to: prefill.to, cc: '', subject: prefill.subject, body: 'Sounds good', draft: false, reply: { id: 'g1', all: false } })
+  await worker.request('mail.send', {
+    accountId: 'gmail:me@gmail.com',
+    to: prefill.to,
+    cc: '',
+    subject: prefill.subject,
+    body: 'Sounds good',
+    draft: false,
+    reply: { id: 'g1', all: false }
+  })
   const sent = api.calls.find((c) => c.url.endsWith('/messages/send'))?.body as { raw: string; threadId: string }
   assert.equal(sent.threadId, 'gt1')
   const raw = fromBase64Url(sent.raw)
@@ -264,27 +371,66 @@ test('replies: Gmail quotes and threads the original; Outlook uses reply and cre
   assert.match(text, /^Sounds good\r\n\r\nOn .+, Ann <ann@a\.com> wrote:\r\n> Body of g1$/)
 
   await worker.request('mail.send', { accountId: 'gmail:me@gmail.com', to: '', cc: '', subject: 'Idea', body: 'later', draft: true })
-  assert.ok(api.calls.some((c) => c.url.endsWith('/drafts')), 'Gmail draft')
+  assert.ok(
+    api.calls.some((c) => c.url.endsWith('/drafts')),
+    'Gmail draft'
+  )
 
-  await worker.request('mail.send', { accountId: 'outlook:me@outlook.com', to: 'cy@c.io', cc: '', subject: 'Re: Hello', body: 'Yes', draft: false, reply: { id: 'o1', all: false } })
-  const reply = api.calls.find((c) => c.url.endsWith('/messages/o1/reply'))?.body as { comment: string; message: { toRecipients: unknown[] } }
+  await worker.request('mail.send', {
+    accountId: 'outlook:me@outlook.com',
+    to: 'cy@c.io',
+    cc: '',
+    subject: 'Re: Hello',
+    body: 'Yes',
+    draft: false,
+    reply: { id: 'o1', all: false }
+  })
+  const reply = api.calls.find((c) => c.url.endsWith('/messages/o1/reply'))?.body as {
+    comment: string
+    message: { toRecipients: unknown[] }
+  }
   assert.equal(reply.comment, 'Yes')
   assert.deepEqual(reply.message.toRecipients, [{ emailAddress: { address: 'cy@c.io' } }])
-  await worker.request('mail.send', { accountId: 'outlook:me@outlook.com', to: 'cy@c.io', cc: '', subject: 'Re: Hello', body: 'Draft', draft: true, reply: { id: 'o1', all: true } })
+  await worker.request('mail.send', {
+    accountId: 'outlook:me@outlook.com',
+    to: 'cy@c.io',
+    cc: '',
+    subject: 'Re: Hello',
+    body: 'Draft',
+    draft: true,
+    reply: { id: 'o1', all: true }
+  })
   assert.ok(api.calls.some((c) => c.url.endsWith('/messages/o1/createReplyAll')))
-  await worker.request('mail.send', { accountId: 'outlook:me@outlook.com', to: 'x@y.io', cc: '', subject: 'New', body: 'Text', draft: true })
+  await worker.request('mail.send', {
+    accountId: 'outlook:me@outlook.com',
+    to: 'x@y.io',
+    cc: '',
+    subject: 'New',
+    body: 'Text',
+    draft: true
+  })
   assert.deepEqual((api.calls.at(-1)?.body as { body: unknown }).body, { contentType: 'Text', content: 'Text' })
   assert.ok(api.calls.at(-1)?.url.endsWith('/me/messages'))
 
-  await assert.rejects(worker.request('mail.send', { accountId: 'outlook:me@outlook.com', to: 'nope', cc: '', subject: 's', body: 'b', draft: false }), /Not an email address: nope/)
-  await assert.rejects(worker.request('mail.send', { accountId: 'outlook:me@outlook.com', to: '', cc: '', subject: 's', body: 'b', draft: false }), /at least one recipient/)
+  await assert.rejects(
+    worker.request('mail.send', { accountId: 'outlook:me@outlook.com', to: 'nope', cc: '', subject: 's', body: 'b', draft: false }),
+    /Not an email address: nope/
+  )
+  await assert.rejects(
+    worker.request('mail.send', { accountId: 'outlook:me@outlook.com', to: '', cc: '', subject: 's', body: 'b', draft: false }),
+    /at least one recipient/
+  )
   await worker.deactivate()
 })
 
 test('an expired access token is renewed once and the call tried again; Microsoft rotates its refresh token', async () => {
   const { api, host, worker } = await ready()
   await worker.request('inbox.load', { fresh: true })
-  const used = api.calls.filter((c) => c.url.startsWith('https://graph')).at(-1)?.auth?.slice(7) ?? ''
+  const used =
+    api.calls
+      .filter((c) => c.url.startsWith('https://graph'))
+      .at(-1)
+      ?.auth?.slice(7) ?? ''
   api.expired.add(used)
   const before = String(host.data().storage['token.outlook:me@outlook.com'])
   await worker.request('mail.setRead', { accountId: 'outlook:me@outlook.com', id: 'o1', read: true })
@@ -312,10 +458,16 @@ test('removing a mailbox forgets its token and its rows', async () => {
   const { host, worker } = await ready()
   await worker.request('inbox.load', { fresh: true })
   const st = await worker.request('account.remove', { accountId: 'gmail:me@gmail.com' })
-  assert.deepEqual(st.accounts.map((a) => a.id), ['outlook:me@outlook.com'])
+  assert.deepEqual(
+    st.accounts.map((a) => a.id),
+    ['outlook:me@outlook.com']
+  )
   assert.equal(host.data().storage['token.gmail:me@gmail.com'], undefined)
   const data = await worker.request('inbox.load', {})
-  assert.deepEqual(data.boxes.map((b) => b.accountId), ['outlook:me@outlook.com'])
+  assert.deepEqual(
+    data.boxes.map((b) => b.accountId),
+    ['outlook:me@outlook.com']
+  )
   await worker.deactivate()
 })
 
@@ -332,7 +484,10 @@ test('the browser coming back to the local port finishes the sign-in by itself',
   const page = await api.realFetch(`http://127.0.0.1:${port}/?state=${u.searchParams.get('state')}&code=xyz`)
   assert.match(await page.text(), /Mailbox connected/)
   assert.deepEqual(worker.posts.find((p) => p.event === 'account.flow')?.payload, { flowId, ok: true })
-  assert.deepEqual((await worker.request('accounts.list')).accounts.map((a) => a.id), ['outlook:me@outlook.com'])
+  assert.deepEqual(
+    (await worker.request('accounts.list')).accounts.map((a) => a.id),
+    ['outlook:me@outlook.com']
+  )
   // The port closes after the sign-in.
   await new Promise((r) => setTimeout(r, 700))
   await assert.rejects(api.realFetch(`http://127.0.0.1:${port}/?code=again`))
@@ -361,7 +516,11 @@ test('the local port ignores requests of other sign-ins and odd addresses, and s
 test('a mailbox removed while its token renews keeps no token', async () => {
   const { api, host, worker } = await ready()
   await worker.request('inbox.load', { fresh: true })
-  const used = api.calls.filter((c) => c.url.startsWith('https://graph')).at(-1)?.auth?.slice(7) ?? ''
+  const used =
+    api.calls
+      .filter((c) => c.url.startsWith('https://graph'))
+      .at(-1)
+      ?.auth?.slice(7) ?? ''
   api.expired.add(used)
   const pending = worker.request('mail.setRead', { accountId: 'outlook:me@outlook.com', id: 'o1', read: true }).catch((e: Error) => e)
   await worker.request('account.remove', { accountId: 'outlook:me@outlook.com' })
@@ -378,12 +537,18 @@ test('several Google login apps: each mailbox signs in and renews through its ow
   await worker.request('app.save', { provider: 'gmail', label: 'Personal', clientId: 'gid-1', clientSecret: 's1' })
   let st = await worker.request('app.save', { provider: 'gmail', label: 'Acme Workspace', clientId: 'gid-2', clientSecret: 's2' })
   const acme = st.apps.find((a) => a.label === 'Acme Workspace')?.id ?? ''
-  await assert.rejects(worker.request('app.save', { provider: 'gmail', label: 'Dup', clientId: 'gid-1', clientSecret: 'x' }), /already in the login app "Personal"/)
+  await assert.rejects(
+    worker.request('app.save', { provider: 'gmail', label: 'Dup', clientId: 'gid-1', clientSecret: 'x' }),
+    /already in the login app "Personal"/
+  )
 
   const { flowId, url } = await worker.request('account.start', { appId: acme })
   const u = new URL(url)
   assert.equal(u.searchParams.get('client_id'), 'gid-2')
-  st = await worker.request('account.finish', { flowId, redirect: `${u.searchParams.get('redirect_uri')}?state=${u.searchParams.get('state')}&code=c` })
+  st = await worker.request('account.finish', {
+    flowId,
+    redirect: `${u.searchParams.get('redirect_uri')}?state=${u.searchParams.get('state')}&code=c`
+  })
   assert.equal(st.accounts[0].appId, acme)
   const exchange = api.calls.find((c) => c.url.includes('oauth2.googleapis.com'))?.body as Record<string, string>
   assert.deepEqual([exchange.client_id, exchange.client_secret], ['gid-2', 's2'])
@@ -399,10 +564,16 @@ test('several Google login apps: each mailbox signs in and renews through its ow
   // An app in use cannot go; renaming it keeps its id and secret.
   await assert.rejects(fresh.request('app.remove', { appId: acme }), /Remove its mailboxes first: Me@Gmail.com/)
   st = await fresh.request('app.save', { id: acme, provider: 'gmail', label: 'Acme', clientId: '' })
-  assert.deepEqual(st.apps.find((a) => a.id === acme), { id: acme, provider: 'gmail', label: 'Acme', clientId: 'gid-2', hasSecret: true })
+  assert.deepEqual(
+    st.apps.find((a) => a.id === acme),
+    { id: acme, provider: 'gmail', label: 'Acme', clientId: 'gid-2', hasSecret: true }
+  )
   await fresh.request('account.remove', { accountId: st.accounts[0].id })
   st = await fresh.request('app.remove', { appId: acme })
-  assert.deepEqual(st.apps.map((a) => a.label), ['Personal'])
+  assert.deepEqual(
+    st.apps.map((a) => a.label),
+    ['Personal']
+  )
   assert.equal(host.data().storage[`app.${acme}.secret`], undefined)
   await fresh.deactivate()
 })
@@ -420,10 +591,13 @@ test('the single setup of 0.1 becomes two login apps, and its mailboxes keep wor
   })
   const worker = await mountWorker(main, { host })
   const st = await worker.request('accounts.list')
-  assert.deepEqual(st.apps.map((a) => [a.id, a.label, a.clientId, a.hasSecret]), [
-    ['google-1', 'Google', 'old-gid', true],
-    ['microsoft-1', 'Microsoft', 'old-mid', true]
-  ])
+  assert.deepEqual(
+    st.apps.map((a) => [a.id, a.label, a.clientId, a.hasSecret]),
+    [
+      ['google-1', 'Google', 'old-gid', true],
+      ['microsoft-1', 'Microsoft', 'old-mid', true]
+    ]
+  )
   assert.equal(host.data().storage.setup, undefined)
   assert.equal(host.data().storage['google.secret'], undefined)
   assert.equal((host.data().storage.accounts as { appId: string }[])[0].appId, 'google-1', 'the 0.1 mailbox is tied to its app')
@@ -431,9 +605,16 @@ test('the single setup of 0.1 becomes two login apps, and its mailboxes keep wor
   // A second Google app, then a rename of the first: the 0.1 mailbox still renews with the old app.
   await worker.request('app.save', { provider: 'gmail', label: 'Acme', clientId: 'acme-gid', clientSecret: 'acme-s' })
   const renamed = await worker.request('app.save', { id: 'google-1', provider: 'gmail', label: 'Personal', clientId: '' })
-  assert.deepEqual(renamed.apps.map((a) => a.label), ['Personal', 'Microsoft', 'Acme'], 'an edit keeps the order')
+  assert.deepEqual(
+    renamed.apps.map((a) => a.label),
+    ['Personal', 'Microsoft', 'Acme'],
+    'an edit keeps the order'
+  )
   await assert.rejects(worker.request('app.remove', { appId: 'google-1' }), /Remove its mailboxes first/)
-  await assert.rejects(worker.request('app.save', { id: 'google-1', provider: 'gmail', label: 'P', clientId: 'other' }), /to change the client ID/)
+  await assert.rejects(
+    worker.request('app.save', { id: 'google-1', provider: 'gmail', label: 'P', clientId: 'other' }),
+    /to change the client ID/
+  )
   const data = await worker.request('inbox.load', { fresh: true })
   assert.equal(data.boxes[0].error, null)
   const renew = api.calls.find((c) => c.url.includes('oauth2.googleapis.com'))?.body as Record<string, string>
@@ -459,11 +640,17 @@ test('login apps: parallel saves keep both; an app removed during sign-in leaves
   await worker.request('app.remove', { appId: two })
   const u = new URL(url)
   await assert.rejects(
-    worker.request('account.finish', { flowId, redirect: `${u.searchParams.get('redirect_uri')}?state=${u.searchParams.get('state')}&code=c` }),
+    worker.request('account.finish', {
+      flowId,
+      redirect: `${u.searchParams.get('redirect_uri')}?state=${u.searchParams.get('state')}&code=c`
+    }),
     /login app changed during sign-in/
   )
   assert.deepEqual((await worker.request('accounts.list')).accounts, [])
-  assert.ok(worker.posts.some((p) => p.event === 'accounts.changed'), 'other panels hear app changes')
+  assert.ok(
+    worker.posts.some((p) => p.event === 'accounts.changed'),
+    'other panels hear app changes'
+  )
   await worker.deactivate()
 })
 
@@ -488,14 +675,26 @@ test('To and Cc suggestions: people seen first, then the mailbox search; senders
   const after = api.calls.length
   await worker.request('people.suggest', { accountId: 'gmail:me@gmail.com', query: 'ruben', remote: true, exclude: [] })
   assert.equal(api.calls.length, after)
-  r = await worker.request('people.suggest', { accountId: 'gmail:me@gmail.com', query: 'van d', remote: false, exclude: ['ruben@boi.test'] })
+  r = await worker.request('people.suggest', {
+    accountId: 'gmail:me@gmail.com',
+    query: 'van d',
+    remote: false,
+    exclude: ['ruben@boi.test']
+  })
   assert.deepEqual(r.people, [], 'an address already in the field is skipped')
   // Outlook asks Graph's $search, quotes taken out.
   r = await worker.request('people.suggest', { accountId: 'outlook:me@outlook.com', query: 'rubi"', remote: true, exclude: [] })
   assert.deepEqual(r.people, [{ name: 'Rubi Lane', email: 'rubi@lane.test' }])
   assert.ok(api.calls.some((c) => c.url.includes('$search="rubi "')))
   // People you write to are remembered.
-  await worker.request('mail.send', { accountId: 'gmail:me@gmail.com', to: 'Zoe Quinn <zoe@q.io>', cc: '', subject: 's', body: 'b', draft: true })
+  await worker.request('mail.send', {
+    accountId: 'gmail:me@gmail.com',
+    to: 'Zoe Quinn <zoe@q.io>',
+    cc: '',
+    subject: 's',
+    body: 'b',
+    draft: true
+  })
   r = await worker.request('people.suggest', { accountId: 'outlook:me@outlook.com', query: 'zoe q', remote: false, exclude: [] })
   assert.deepEqual(r.people, [{ name: 'Zoe Quinn', email: 'zoe@q.io' }])
   await worker.deactivate()
@@ -548,7 +747,11 @@ test('Apple Mail: pick an account, read the inbox, open, archive, reply, and exp
         return [{ name: 'Outlook', emails: ['me@outlook.com'], enabled: true }]
       case 'list': {
         const known = new Set(i.known as string[])
-        return { mails: inbox.map((m) => ({ ...m, snippet: known.has(m.id) ? null : m.snippet })), next: null, unread: inbox.filter((m) => !m.read).length }
+        return {
+          mails: inbox.map((m) => ({ ...m, snippet: known.has(m.id) ? null : m.snippet })),
+          next: null,
+          unread: inbox.filter((m) => !m.read).length
+        }
       }
       case 'get':
         if (i.id === '99') throw new Error('execution error: Error: NO_MESSAGE (-2700)')
@@ -559,17 +762,25 @@ test('Apple Mail: pick an account, read the inbox, open, archive, reply, and exp
   })
   try {
     const worker = await mountWorker(main, { host: mockHost() })
-    assert.deepEqual((await worker.request('applemail.accounts')).accounts, [{ name: 'Outlook', emails: ['me@outlook.com'], enabled: true }])
+    assert.deepEqual((await worker.request('applemail.accounts')).accounts, [
+      { name: 'Outlook', emails: ['me@outlook.com'], enabled: true }
+    ])
     await assert.rejects(worker.request('applemail.add', { name: 'Outlook', email: 'other@x.io' }), /not an address of Outlook/)
     const st = await worker.request('applemail.add', { name: 'Outlook', email: 'me@outlook.com' })
-    assert.deepEqual(st.accounts.map((a) => [a.id, a.provider, a.mailAccount]), [['applemail:me@outlook.com', 'applemail', 'Outlook']])
+    assert.deepEqual(
+      st.accounts.map((a) => [a.id, a.provider, a.mailAccount]),
+      [['applemail:me@outlook.com', 'applemail', 'Outlook']]
+    )
 
     const data = await worker.request('inbox.load', { fresh: true })
     const box = data.boxes[0]
-    assert.deepEqual(box.mails.map((m) => [m.id, m.from.email, m.unread, m.snippet]), [
-      ['11', 'ivy@north.test', true, 'Ciao, ecco il contratto'],
-      ['10', 'bob@b.io', false, 'old']
-    ])
+    assert.deepEqual(
+      box.mails.map((m) => [m.id, m.from.email, m.unread, m.snippet]),
+      [
+        ['11', 'ivy@north.test', true, 'Ciao, ecco il contratto'],
+        ['10', 'bob@b.io', false, 'old']
+      ]
+    )
     assert.equal(box.unread, 1)
     assert.deepEqual(runs.find((r) => r.script === 'list')?.input, { account: 'Outlook', offset: 0, size: 25, known: [] })
     // A second reload passes the ids it knows: Mail skips their text, the kept snippet stays.
@@ -586,20 +797,90 @@ test('Apple Mail: pick an account, read the inbox, open, archive, reply, and exp
     await worker.request('mail.archive', { accountId: 'applemail:me@outlook.com', id: '10' })
     assert.deepEqual(runs.at(-1), { script: 'archive', input: { account: 'Outlook', id: '10' } })
 
-    await worker.request('mail.send', { accountId: 'applemail:me@outlook.com', to: 'Ivy <ivy@north.test>', cc: '', subject: 'Re: Contratto', body: 'Firmato', draft: false, reply: { id: '11', all: false } })
+    await worker.request('mail.send', {
+      accountId: 'applemail:me@outlook.com',
+      to: 'Ivy <ivy@north.test>',
+      cc: '',
+      subject: 'Re: Contratto',
+      body: 'Firmato',
+      draft: false,
+      reply: { id: '11', all: false }
+    })
     const sent = runs.at(-1) as { script: string; input: Record<string, unknown> }
     assert.equal(sent.script, 'send')
     const { text, ...rest } = sent.input
-    assert.deepEqual(rest, { account: 'Outlook', from: 'me@outlook.com', to: [{ name: 'Ivy', email: 'ivy@north.test' }], cc: [], subject: 'Re: Contratto', draft: false, replyId: '11', all: false })
+    assert.deepEqual(rest, {
+      account: 'Outlook',
+      from: 'me@outlook.com',
+      to: [{ name: 'Ivy', email: 'ivy@north.test' }],
+      cc: [],
+      subject: 'Re: Contratto',
+      draft: false,
+      replyId: '11',
+      all: false
+    })
     // The quote is written by the worker, as for Gmail: Mail's own is empty without a window.
     assert.match(String(text), /^Firmato\n\nOn .+, Ivy Chen <ivy@north\.test> wrote:\n> Ciao$/)
 
     // A mail gone in Mail leaves the rows; a refusal says where to allow Orca.
-    await assert.rejects(worker.request('mail.open', { accountId: 'applemail:me@outlook.com', id: '99' }), (e: unknown) => (e as { code?: string }).code === 'conflict')
+    await assert.rejects(
+      worker.request('mail.open', { accountId: 'applemail:me@outlook.com', id: '99' }),
+      (e: unknown) => (e as { code?: string }).code === 'conflict'
+    )
     refuse = 'execution error: Error: Not authorized to send Apple events to Mail. (-1743)'
     await assert.rejects(worker.request('applemail.accounts'), /Privacy & Security → Automation/)
     await worker.deactivate()
   } finally {
     main.useAppleMailRunner(null)
   }
+})
+
+test('images of a mail: a web image downloaded once, and cid: images from Gmail and Outlook', async () => {
+  const { api, worker } = await ready()
+  const { useTransport } = await import('./images')
+  const asked: string[] = []
+  let busy = true
+  useTransport(async (url) => {
+    asked.push(url.href)
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const status = url.href.includes('busy') && busy ? 503 : 200
+    return { status, location: null, length: png.length, drop: () => undefined, read: async () => png }
+  })
+  try {
+    const [web] = await Promise.all([
+      worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'https://img.test/logo.png' }),
+      worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'https://img.test/logo.png' })
+    ])
+    assert.match(web.data ?? '', /^data:image\/png;base64,/)
+    await worker.request('mail.image', { accountId: 'outlook:me@outlook.com', id: 'o1', src: 'https://img.test/logo.png' })
+    assert.equal(asked.filter((u) => u === 'https://img.test/logo.png').length, 1, 'fetched once, also when asked twice at once')
+    // A server error is not kept: the next ask tries again.
+    assert.equal(
+      (await worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'https://img.test/busy.png' })).data,
+      null
+    )
+    busy = false
+    assert.match(
+      (await worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'https://img.test/busy.png' })).data ?? '',
+      /^data:image\/png/
+    )
+    const local = await worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'http://192.168.1.1/x.png' })
+    assert.equal(local.data, null)
+    const gcid = await worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'cid:logo@boi' })
+    assert.match(gcid.data ?? '', /^data:image\/jpeg;base64,/)
+    const ocid = await worker.request('mail.image', { accountId: 'outlook:me@outlook.com', id: 'o1', src: 'cid:logo@o' })
+    assert.match(ocid.data ?? '', /^data:image\/png;base64,/)
+    const none = await worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'cid:nope' })
+    assert.equal(none.data, null)
+    assert.equal(
+      api.calls.filter((c) => c.url.endsWith('/messages/g1?format=full')).length,
+      1,
+      'one read of the mail for all its cid: images'
+    )
+    // Graph: the list asks only base fields; contentId comes with each attachment.
+    assert.ok(api.calls.some((c) => c.url.endsWith('/attachments?$select=id,isInline,size')))
+  } finally {
+    useTransport(null)
+  }
+  await worker.deactivate()
 })
