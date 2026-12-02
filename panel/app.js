@@ -1330,8 +1330,6 @@ orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
   // would make the worker reload every mailbox behind the clock's partial reloads.
   if (document.visibilityState !== 'visible') return
   if (S.data?.loadedAt !== loadedAt) void load(false, true)
-}) => {
-  if (S.data?.loadedAt !== loadedAt) void load(false, true)
 })
 orca.plugin.on('mail.changed', (change) => applyChange(change))
 /**
@@ -1398,7 +1396,16 @@ orca.plugin.on('account.flow', ({ flowId, ok, error }) => {
  */
 function poll() {
   if (document.visibilityState !== 'visible' || !accounts().length || busy()) return
-  request('inbox.load', {}).catch(() => undefined)
+  // The answer is the worker's copy: take it when it is newer (the clock may have reloaded some
+  // mailboxes while this panel was hidden and did not listen).
+  request('inbox.load', {})
+    .then((answer) => {
+      if (answer && answer.loadedAt !== S.data?.loadedAt && !busy()) {
+        S.data = answer
+        render()
+      }
+    })
+    .catch(() => undefined)
 }
 setInterval(poll, 60_000)
 document.addEventListener('visibilitychange', poll)
