@@ -26,6 +26,19 @@ Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailb
 **Archive** means what it means in each mailbox: in Gmail the mail leaves the Inbox (it stays in All
 Mail); in Outlook it moves to the Archive folder. The plugin never deletes mail.
 
+## Notifications of new mail
+
+Each mailbox has a bell, in the switcher on top and in **Mailboxes**: off at first, so only the
+mailboxes you choose ever notify. With the bell on, a new unread mail (not one from an older page)
+shows a notification: the sender, the subject, the first words. More than 3 at once become one
+"N new mails". The first reload after turning a bell on only sets the starting point.
+
+On a Mac with **alerter** (`brew install vjeantet/tap/alerter`, once; macOS then asks to allow
+notifications from alerter), the notification is a native one with the Mail icon, and a click
+brings Orca to the front with that mail open (several new mails: that mailbox's inbox). Without
+alerter, Orca shows its own notification (text only), and the panel opens the mail if you come
+back to it within a minute. Nothing in Orca is changed; updates work as before.
+
 ## What is kept between starts
 
 The inbox rows (up to 200 per mailbox, no bodies) are kept in the plugin's storage, so the panel
