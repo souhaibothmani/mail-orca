@@ -20,6 +20,8 @@ export interface MailApi {
   setRead(id: string, read: boolean): Promise<void>
   archive(id: string): Promise<void>
   send(mail: Send, draft: boolean): Promise<void>
+  /** People on the mails the mailbox's own search finds for `query` (from, to, cc). */
+  searchPeople(query: string): Promise<Person[]>
 }
 
 /** At most `n` calls at once: Gmail counts calls per second per user. */
@@ -167,6 +169,18 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
       const message = original ? { raw, threadId: original.threadId } : { raw }
       if (draft) await http('POST', `${GMAIL}/drafts`, { message })
       else await http('POST', `${GMAIL}/messages/send`, message)
+    },
+    async searchPeople(query) {
+      // Gmail's own search, over every folder; then the From, To and Cc of a few hits.
+      // A leading "-" would make Gmail exclude the word: search words only.
+      const words = query.replace(/(^|\s)[-+]+/g, '$1').trim()
+      if (!words) return []
+      const hits = await http<{ messages?: { id: string }[] }>('GET', `${GMAIL}/messages?maxResults=6&q=${encodeURIComponent(words)}`)
+      // A mail deleted between the search and the read is skipped, not the whole search.
+      const heads = await pool((hits.messages ?? []).map((m) => m.id), 6, (id) =>
+        http<GMessage>('GET', `${GMAIL}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc`).catch(() => null)
+      )
+      return heads.flatMap((m) => (m ? ['From', 'To', 'Cc'].flatMap((h) => parseAddresses(header(m, h))) : []))
     }
   }
 }
@@ -270,6 +284,12 @@ export function outlook(accountId: string, http: Http): MailApi {
       const full = { ...message, body: { contentType: 'Text', content: mail.text } }
       if (draft) await http('POST', `${GRAPH}/messages`, full)
       else await http('POST', `${GRAPH}/sendMail`, { message: full, saveToSentItems: true })
+    },
+    async searchPeople(query) {
+      // Graph's mail search, one call; a quote would end the search string, so none go in.
+      const q = encodeURIComponent(`"${query.replace(/["\\]/g, ' ')}"`)
+      const page = await http<{ value?: GraphMessage[] }>('GET', `${GRAPH}/messages?$search=${q}&$top=15&$select=from,toRecipients,ccRecipients`)
+      return (page.value ?? []).flatMap((m) => [person(m.from), ...(m.toRecipients ?? []).map(person), ...(m.ccRecipients ?? []).map(person)])
     }
   }
 }

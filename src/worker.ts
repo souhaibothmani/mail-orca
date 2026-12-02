@@ -6,6 +6,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refreshTokens } from './oauth'
 import type { Flow, Listener, OAuthApp, Tokens } from './oauth'
 import { formatPerson, replyRecipients, replySubject, splitRecipients } from './mime'
+import { remember, score, suggest } from './people'
+import type { Index } from './people'
 import { call, gmail, outlook } from './providers'
 import type { MailApi } from './providers'
 import type {
@@ -27,6 +29,8 @@ const appSecretKey = (appId: string) => `app.${appId}.secret`
 const OLD_SETUP_KEY = 'setup'
 const OLD_GOOGLE_SECRET_KEY = 'google.secret'
 const INBOX_KEY = 'inbox'
+const PEOPLE_KEY = 'people'
+const COLORS_KEY = 'colors'
 const tokenKey = (accountId: string) => `token.${accountId}`
 
 /** A copy younger than this answers alone; an older one answers too, with a reload behind it. */
@@ -166,8 +170,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     const list = await apps()
     const shown: LoginApp[] = []
     for (const a of list) shown.push({ ...a, hasSecret: a.provider === 'outlook' || !!(await getSecret(appSecretKey(a.id))) })
-    return { accounts: await accounts(), apps: shown }
+    const colors = await colorMap()
+    return { accounts: (await accounts()).map((a) => (colors[a.id] ? { ...a, color: colors[a.id] } : a)), apps: shown }
   }
+
+  /** Chosen dot colours, by mailbox; kept apart from the mailbox so a new sign-in keeps it. */
+  async function colorMap(): Promise<Record<string, string>> {
+    const v = await orca.storage.get(COLORS_KEY)
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as unknown as Record<string, string>) : {}
+  }
+
+  // ---------- people for the composer ----------
+
+  let people: Promise<Index> | null = null
+  const peopleIndex = () =>
+    (people ??= orca.storage
+      .get(PEOPLE_KEY)
+      .then((v) => (v && typeof v === 'object' && !Array.isArray(v) ? (v as unknown as Index) : {}))
+      .catch(() => ({}) as Index))
+
+  let peopleTimer: ReturnType<typeof setTimeout> | null = null
+  /** Adds people and writes the index a moment later (one write for many changes). */
+  function learn(list: { name: string; email: string }[], weight: number, when = Date.now()): void {
+    if (!list.length) return
+    void peopleIndex().then((index) => {
+      remember(index, list, weight, when)
+      if (peopleTimer) return
+      peopleTimer = setTimeout(() => {
+        peopleTimer = null
+        orca.storage.set(PEOPLE_KEY, index as unknown as never).catch((e: Error) => log(`people not kept: ${e.message}`))
+      }, 2000)
+    })
+  }
+
+  /** Remote answers per mailbox and query, for a minute: typing back and forth costs nothing. */
+  const searched = new Map<string, { at: number; people: { name: string; email: string }[] }>()
 
   // ---------- access tokens ----------
 
@@ -385,6 +422,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     await dropSecret(tokenKey(accountId))
     access.delete(accountId)
     await orca.storage.set(ACCOUNTS_KEY, (await accounts()).filter((a) => a.id !== accountId) as unknown as never)
+    const colors = await colorMap()
+    if (colors[accountId]) {
+      delete colors[accountId]
+      await orca.storage.set(COLORS_KEY, colors as unknown as never)
+    }
     if (inbox) {
       inbox = { ...inbox, boxes: inbox.boxes.filter((b) => b.accountId !== accountId) }
       void persist()
@@ -586,6 +628,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('mail.open', async ({ accountId, id }) => {
     const api = apiFor(await accountOf(accountId))
     const mail = await onMail(accountId, id, () => api.get(id))
+    // Everyone on an opened mail, but not your own mailboxes.
+    const mine = new Set((await accounts()).map((a) => a.email.toLowerCase()))
+    learn([mail.from, ...mail.to, ...mail.cc, ...mail.replyTo].filter((p) => !mine.has(p.email.toLowerCase())), 1, mail.date)
     if (mail.unread) {
       // Opening marks it read, as mail apps do. The mail shows even if this call fails.
       api
@@ -620,7 +665,45 @@ export default function activate(orca: OrcaWorkerApi): void {
     const api = apiFor(account)
     const reply = out.reply ? { mail: await api.get(out.reply.id), all: out.reply.all } : undefined
     await api.send({ to: to.people, cc: cc.people, subject: out.subject, text: out.body, reply }, out.draft)
+    // People you write to are the best suggestions next time.
+    learn([...to.people, ...cc.people], 3)
     return { ok: true as const }
+  })
+
+  orca.panels.handle('people.suggest', async ({ accountId, query, remote, exclude }) => {
+    const q = query.trim()
+    if (q.length < 2) return { people: [] }
+    const index = await peopleIndex()
+    // The rows of every kept inbox count too (who wrote to you).
+    for (const b of inbox?.boxes ?? []) remember(index, b.mails.map((m) => m.from), 0, 0)
+    if (remote) {
+      const key = `${accountId}\n${q.toLowerCase()}`
+      let hit = searched.get(key)
+      if (!hit || Date.now() - hit.at > 60_000) {
+        const account = await accountOf(accountId)
+        // A search hit is found, not seen: only the people who match what is typed are kept, at
+        // weight 0, so lists and newsletters on those mails do not crowd the suggestions.
+        const mine = new Set((await accounts()).map((a) => a.email.toLowerCase()))
+        const found = (await apiFor(account).searchPeople(q)).filter((p) => !mine.has(p.email.toLowerCase()) && score(p, q) > 0)
+        hit = { at: Date.now(), people: found }
+        searched.set(key, hit)
+        if (searched.size > 200) searched.delete(searched.keys().next().value as string)
+        learn(found, 0)
+        remember(index, found, 0, 0)
+      }
+    }
+    return { people: suggest(index, q, 8, exclude) }
+  })
+
+  orca.panels.handle('account.color', async ({ accountId, color }) => {
+    if (color !== null && !/^#[0-9a-f]{6}$/i.test(color)) throw fail('invalid_params', 'A colour is #rrggbb.')
+    await accountOf(accountId)
+    const colors = await colorMap()
+    if (color) colors[accountId] = color.toLowerCase()
+    else delete colors[accountId]
+    await orca.storage.set(COLORS_KEY, colors as unknown as never)
+    orca.panels.post('accounts.changed', { at: Date.now() })
+    return state()
   })
 
   /** What a reply starts with: who it goes to and its subject. The panel fills its fields with it. */

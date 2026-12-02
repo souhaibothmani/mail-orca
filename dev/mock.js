@@ -54,6 +54,12 @@ const answers = {
   'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
   'app.save': (p) => { window.__appSaved = p; return state },
   'app.remove': () => state,
+  'people.suggest': (q) => {
+    const all = [{ name: 'Nora Vale', email: 'nora@acme.test' }, { name: 'Nora Quist', email: 'n.quist@north.test' }, { name: '', email: 'noreen@studio.test' }]
+    const hits = all.filter((p) => (p.name + ' ' + p.email).toLowerCase().includes(q.query.toLowerCase()))
+    return { people: q.remote ? hits : hits.slice(0, 1) }
+  },
+  'account.color': (r) => { const a = state.accounts.find((x) => x.id === r.accountId); if (r.color) a.color = r.color; else delete a.color; return state },
   'account.start': () => ({ flowId: 'f1', url: 'https://accounts.google.com/o/oauth2/v2/auth?x=1' }),
   'account.finish': () => state,
   'account.remove': () => state

@@ -90,3 +90,47 @@ export function sizeLabel(bytes) {
 export function validView(view, accounts) {
   return view === ALL || accounts.some((a) => a.id === view) ? view : ALL
 }
+
+/** The colours a mailbox's dot can take, for the picker. */
+export const PALETTE = ['#4772fa', '#12a594', '#30a46c', '#8bc34a', '#f5a524', '#f76b15', '#e5484d', '#d6409f', '#8e4ec6', '#6e56cf', '#8d8d8d', '#e9e9e9']
+
+/** Typed into To or Cc: what the suggestions look for, and where it starts. */
+export const SUGGEST_FROM = 4
+
+/**
+ * The address being typed in a To or Cc field: the text after the last comma or semicolon before
+ * the cursor. `start` is where it begins in the value.
+ * @param {string} value
+ * @param {number} caret
+ */
+export function tokenAt(value, caret) {
+  const before = value.slice(0, caret)
+  const cut = Math.max(before.lastIndexOf(','), before.lastIndexOf(';')) + 1
+  const lead = before.slice(cut).match(/^\s*/)[0].length
+  return { start: cut + lead, text: before.slice(cut + lead) }
+}
+
+/** A person as it goes in a To or Cc field. */
+export function personText(p) {
+  if (!p.name || p.name === p.email) return p.email
+  const name = /[",;<>@()]/.test(p.name) ? `"${p.name.replace(/(["\\])/g, '\\$1')}"` : p.name
+  return `${name} <${p.email}>`
+}
+
+/**
+ * The field after picking a suggestion: the typed text becomes the person, then ", " so the next
+ * one can be typed. Text after the cursor (the next addresses) stays.
+ */
+export function pickInto(value, caret, person) {
+  const { start } = tokenAt(value, caret)
+  const after = value.slice(caret).replace(/^[^,;]*/, '')
+  const head = value.slice(0, start) + personText(person)
+  const rest = after.replace(/^[,;]\s*/, '')
+  const next = rest ? `${head}, ${rest}` : `${head}, `
+  return { value: next, caret: head.length + 2 }
+}
+
+/** The addresses already in a field, so suggestions skip them. */
+export function emailsIn(value) {
+  return [...value.matchAll(/[^\s<>,;"]+@[^\s<>,;"]+/g)].map((m) => m[0].toLowerCase())
+}

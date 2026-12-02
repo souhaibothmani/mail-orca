@@ -957,3 +957,109 @@ h2.sec .num,
 .flow > b {
   display: block;
 }
+
+/* ---------- To and Cc suggestions ---------- */
+
+.c-row {
+  position: relative;
+}
+
+.suggest {
+  position: absolute;
+  top: 100%;
+  left: 64px;
+  right: 0;
+  z-index: 20;
+  margin-top: 2px;
+  padding: 4px;
+  border-radius: var(--radius);
+  background: var(--orca-popover, #252525);
+  border: 1px solid var(--line);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 35%);
+}
+
+.suggest button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 5px;
+  text-align: left;
+}
+
+.suggest button.on,
+.suggest button:hover {
+  background: var(--hover);
+}
+
+.suggest .name,
+.suggest .addr {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.suggest .addr,
+.suggest .searching {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.suggest .searching {
+  padding: 4px 8px;
+}
+
+/* ---------- mailbox colour ---------- */
+
+.dot-btn {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  margin: -7px;
+  border-radius: 50%;
+}
+
+.dot-btn:hover {
+  background: var(--hover);
+}
+
+.dot-btn .dot {
+  width: 10px;
+  height: 10px;
+}
+
+.palette {
+  left: -4px;
+  right: auto;
+  top: 26px;
+  min-width: 0;
+  padding: 8px;
+}
+
+.swatches {
+  display: grid;
+  grid-template-columns: repeat(6, 22px);
+  gap: 6px;
+}
+
+.swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+}
+
+.swatch.on {
+  border-color: var(--fg);
+}
+
+.palette .auto {
+  height: auto;
+  margin-top: 8px;
+  padding: 4px 6px;
+  color: var(--muted);
+  font-size: 12px;
+}

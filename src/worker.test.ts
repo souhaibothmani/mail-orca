@@ -52,6 +52,10 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
     const G = 'https://gmail.googleapis.com/gmail/v1/users/me'
     if (url.startsWith(G)) {
       const path = url.slice(G.length)
+      if (path.startsWith('/messages?maxResults=6&q=')) {
+        const q = decodeURIComponent(path.split('&q=')[1]).toLowerCase()
+        return json({ messages: q.startsWith('ruben') ? [{ id: 'g1' }] : [] })
+      }
       if (path.startsWith('/messages?labelIds=INBOX&labelIds=UNREAD'))
         return json({ messages: gmail.filter((m) => m.labelIds.includes('INBOX') && m.labelIds.includes('UNREAD')).map((m) => ({ id: m.id })) })
       if (path.startsWith('/messages?labelIds=INBOX')) return json({ messages: gmail.filter((m) => m.labelIds.includes('INBOX')).map((m) => ({ id: m.id, threadId: m.threadId })) })
@@ -64,6 +68,7 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
           { name: 'From', value: m.from },
           { name: 'Subject', value: m.subject },
           { name: 'To', value: 'Me G <me@gmail.com>' },
+          { name: 'Cc', value: 'Ruben Van Dam <ruben@boi.test>' },
           { name: 'Message-ID', value: `<${m.id}@a.com>` }
         ]
         return json({
@@ -89,6 +94,10 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
     if (url.startsWith(M)) {
       const path = url.slice(M.length)
       if (path.startsWith('/mailFolders/inbox/messages')) return json({ value: outlook })
+      if (path.startsWith('/messages?$search=')) {
+        calls.at(-1)!.url = decodeURIComponent(url)
+        return json({ value: [{ from: { emailAddress: { name: 'Rubi Lane', address: 'rubi@lane.test' } }, toRecipients: [], ccRecipients: [] }] })
+      }
       if (path.startsWith('/mailFolders/inbox?')) return json({ unreadItemCount: outlook.filter((m) => !m.isRead).length })
       const one = /^\/messages\/([^/?]+)(\/(\w+))?/.exec(path)
       if (one) {
@@ -109,6 +118,12 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
     return new Response('', { status: 404 })
   }) as typeof fetch
   return { calls, gmail, outlook, expired, realFetch: original, restore: () => (globalThis.fetch = original) }
+}
+
+/** The kept people index, after the worker's delayed write. */
+async function peopleOf(worker: Awaited<ReturnType<typeof mountWorker>>) {
+  await new Promise((r) => setTimeout(r, 2100))
+  return worker.host.data().storage.people
 }
 
 let restore: (() => void) | null = null
@@ -449,5 +464,57 @@ test('login apps: parallel saves keep both; an app removed during sign-in leaves
   )
   assert.deepEqual((await worker.request('accounts.list')).accounts, [])
   assert.ok(worker.posts.some((p) => p.event === 'accounts.changed'), 'other panels hear app changes')
+  await worker.deactivate()
+})
+
+test('To and Cc suggestions: people seen first, then the mailbox search; senders of the inbox count', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  // Ann wrote to the Gmail inbox: known at once, with no call.
+  const before = api.calls.length
+  let r = await worker.request('people.suggest', { accountId: 'gmail:me@gmail.com', query: 'ann', remote: false, exclude: [] })
+  assert.deepEqual(r.people, [{ name: 'Ann', email: 'ann@a.com' }])
+  assert.equal(api.calls.length, before)
+  // Ruben is on no kept row: the Gmail search finds him on a mail's Cc.
+  r = await worker.request('people.suggest', { accountId: 'gmail:me@gmail.com', query: 'rube', remote: false, exclude: [] })
+  assert.deepEqual(r.people, [])
+  r = await worker.request('people.suggest', { accountId: 'gmail:me@gmail.com', query: 'ruben', remote: true, exclude: [] })
+  assert.deepEqual(r.people, [{ name: 'Ruben Van Dam', email: 'ruben@boi.test' }])
+  // The other people on that mail (Ann, me) were found, not matched: they are not learnt from it.
+  const kept = (await peopleOf(worker)) as Record<string, { count: number }>
+  assert.equal(kept['me@gmail.com'], undefined, 'never my own mailbox')
+  assert.equal(kept['ruben@boi.test']?.count, 0, 'a search hit is found, not seen')
+  // Asked again within a minute: no new search. And he is known locally now.
+  const after = api.calls.length
+  await worker.request('people.suggest', { accountId: 'gmail:me@gmail.com', query: 'ruben', remote: true, exclude: [] })
+  assert.equal(api.calls.length, after)
+  r = await worker.request('people.suggest', { accountId: 'gmail:me@gmail.com', query: 'van d', remote: false, exclude: ['ruben@boi.test'] })
+  assert.deepEqual(r.people, [], 'an address already in the field is skipped')
+  // Outlook asks Graph's $search, quotes taken out.
+  r = await worker.request('people.suggest', { accountId: 'outlook:me@outlook.com', query: 'rubi"', remote: true, exclude: [] })
+  assert.deepEqual(r.people, [{ name: 'Rubi Lane', email: 'rubi@lane.test' }])
+  assert.ok(api.calls.some((c) => c.url.includes('$search="rubi "')))
+  // People you write to are remembered.
+  await worker.request('mail.send', { accountId: 'gmail:me@gmail.com', to: 'Zoe Quinn <zoe@q.io>', cc: '', subject: 's', body: 'b', draft: true })
+  r = await worker.request('people.suggest', { accountId: 'outlook:me@outlook.com', query: 'zoe q', remote: false, exclude: [] })
+  assert.deepEqual(r.people, [{ name: 'Zoe Quinn', email: 'zoe@q.io' }])
+  await worker.deactivate()
+})
+
+test('a chosen mailbox colour is kept, survives a new sign-in, and goes with the mailbox', async () => {
+  const { host, worker } = await ready()
+  await assert.rejects(worker.request('account.color', { accountId: 'gmail:me@gmail.com', color: 'red' }), /#rrggbb/)
+  await assert.rejects(worker.request('account.color', { accountId: 'gmail:nobody@x.io', color: '#ffffff' }), /no longer connected/)
+  let st = await worker.request('account.color', { accountId: 'gmail:me@gmail.com', color: '#E5484D' })
+  assert.equal(st.accounts.find((a) => a.id === 'gmail:me@gmail.com')?.color, '#e5484d')
+  assert.ok(worker.posts.some((p) => p.event === 'accounts.changed'))
+  await connect(worker, 'gmail')
+  st = await worker.request('accounts.list')
+  assert.equal(st.accounts.find((a) => a.id === 'gmail:me@gmail.com')?.color, '#e5484d', 'kept after signing in again')
+  st = await worker.request('account.color', { accountId: 'gmail:me@gmail.com', color: null })
+  assert.equal(st.accounts.find((a) => a.id === 'gmail:me@gmail.com')?.color, undefined)
+  await worker.request('account.color', { accountId: 'outlook:me@outlook.com', color: '#30a46c' })
+  await worker.request('account.remove', { accountId: 'outlook:me@outlook.com' })
+  assert.deepEqual(host.data().storage.colors, {})
   await worker.deactivate()
 })

@@ -42,3 +42,13 @@ test('a kept view whose mailbox is gone falls back to all inboxes', () => {
   assert.equal(L.colorOf('gmail:a'), L.colorOf('gmail:a'))
   assert.equal(L.senderName({ name: '', email: 'ann@a.com' }), 'ann')
 })
+
+test('To and Cc: the address being typed, and picking a suggestion into the field', () => {
+  assert.deepEqual(L.tokenAt('ann@a.com, rube', 15), { start: 11, text: 'rube' })
+  assert.deepEqual(L.pickInto('ann@a.com, rube', 15, { name: 'Ruben', email: 'r@x.io' }), { value: 'ann@a.com, Ruben <r@x.io>, ', caret: 27 })
+  // Typing in front of other addresses keeps them.
+  assert.deepEqual(L.pickInto('rube, bob@b.io', 4, { name: '', email: 'r@x.io' }), { value: 'r@x.io, bob@b.io', caret: 8 })
+  assert.equal(L.personText({ name: 'Doe, Jane', email: 'j@x.io' }), '"Doe, Jane" <j@x.io>')
+  assert.deepEqual(L.emailsIn('Ann <ANN@a.com>; b@y.io'), ['ann@a.com', 'b@y.io'])
+  assert.equal(L.SUGGEST_FROM, 4)
+})

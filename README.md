@@ -9,10 +9,14 @@ Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailb
 2. **Mail**: sender, To, Cc, date, the mailbox it is in, then the mail. **Reply**, **Reply all**,
    mark as unread, archive. Opening a mail marks it read, here and in Gmail or Outlook. Links open in
    your browser. Attachments are listed by name and size (download them in Gmail or Outlook).
-3. **Compose**: From (for a new mail), To, Cc, Subject, the text. **Send** (or Ctrl/Cmd+Enter)
+3. **Compose**: From (for a new mail), To, Cc, Subject, the text. From the 4th letter in To or Cc,
+   a list suggests people: at once from everyone seen in your inboxes, on mails you opened, and
+   people you wrote to; a moment later also from the mailbox's own search (Gmail search, Outlook
+   search). Arrows move, Enter or Tab picks, Esc closes. **Send** (or Ctrl/Cmd+Enter)
    sends; **Save as draft** puts it in the mailbox's real Drafts folder, so you can finish it in
    Gmail or Outlook. A reply quotes the original under your text and stays in its thread.
-4. **Mailboxes**: your mailboxes, and your **login apps** (the setup below). Each login app has its
+4. **Mailboxes**: your mailboxes (click a mailbox's dot to choose its colour), and your **login
+   apps** (the setup below). Each login app has its
    own **Add Gmail** / **Add Outlook** button, **Edit** and **Remove**.
 
 **Archive** means what it means in each mailbox: in Gmail the mail leaves the Inbox (it stays in All
@@ -115,6 +119,11 @@ open the panel.
 
 ## Not in this version
 
+- The mailbox search behind the suggestions works on whole words (Gmail does not match "rube" to
+  "ruben"); the people already seen match on any start of a word. The people list is shared by
+  all mailboxes and stays after you remove one.
+- Suggestions for colleagues you never exchanged mail with: that needs the Google directory or
+  Microsoft people permissions, and a new sign-in of each mailbox.
 - Search, folders other than the Inbox, labels, attachments to download or add, forwarding.
 - HTML in what you write: mail goes out as plain text.
 - Work or school Microsoft 365 mailboxes may need their admin to approve the app.

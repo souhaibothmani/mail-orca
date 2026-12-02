@@ -2,7 +2,23 @@
 // (`orca.plugin.request` / `orca.plugin.on`), which is the part that calls Gmail and Outlook.
 // Screens: Inbox (all mailboxes, or one) -> Mail -> Compose; Mailboxes for setup and sign-in.
 import { mailBody } from './mailbody.js'
-import { ALL, colorOf, dateLabel, fullDate, mailsOf, providerName, senderName, sizeLabel, unreadOf, validView } from './logic.js'
+import {
+  ALL,
+  PALETTE,
+  SUGGEST_FROM,
+  emailsIn,
+  pickInto,
+  tokenAt,
+  colorOf,
+  dateLabel,
+  fullDate,
+  mailsOf,
+  providerName,
+  senderName,
+  sizeLabel,
+  unreadOf,
+  validView
+} from './logic.js'
 
 const orca = window.orca
 const VIEW_KEY = 'mail.view'
@@ -94,6 +110,10 @@ const S = {
   /** The login app form: null when closed; `id` when it edits one. */
   appForm: null,
   appRemoveArmed: null,
+  /** The mailbox whose colour palette is open. */
+  colorMenu: null,
+  /** Suggestions under To or Cc: { key, items, index } */
+  suggest: null,
   loadingMore: false
 }
 
@@ -399,8 +419,61 @@ function backButton(label, onclick) {
   return h('button', { class: 'back', onclick }, icon('back'), h('span', {}, label))
 }
 
+/** A mailbox's colour: the one chosen in Mailboxes, else a stable automatic one. */
+const colorFor = (accountId) => accountOf(accountId)?.color || colorOf(accountId)
+
 function dot(accountId) {
-  return h('span', { class: 'dot', style: `background:${colorOf(accountId)}` })
+  return h('span', { class: 'dot', style: `background:${colorFor(accountId)}` })
+}
+
+/** The dot on the Mailboxes screen: a click opens the colour palette. */
+function colorButton(a) {
+  const open = S.colorMenu === a.id
+  const pick = async (color) => {
+    S.colorMenu = null
+    const answer = await run(() => request('account.color', { accountId: a.id, color }))
+    if (answer) S.state = answer
+    render()
+  }
+  return h(
+    'div',
+    { class: 'anchor' },
+    h(
+      'button',
+      {
+        class: 'dot-btn',
+        title: 'Choose a colour',
+        'aria-label': `Colour of ${a.email}`,
+        'aria-expanded': String(open),
+        onclick: (e) => {
+          e.stopPropagation()
+          S.colorMenu = open ? null : a.id
+          render()
+        }
+      },
+      dot(a.id)
+    ),
+    open
+      ? h(
+          'div',
+          { class: 'menu palette', role: 'menu', onclick: (e) => e.stopPropagation() },
+          h(
+            'div',
+            { class: 'swatches' },
+            PALETTE.map((c) =>
+              h('button', {
+                class: `swatch${colorFor(a.id) === c ? ' on' : ''}`,
+                style: `background:${c}`,
+                title: c,
+                'aria-label': `Colour ${c}`,
+                onclick: () => pick(c)
+              })
+            )
+          ),
+          a.color ? h('button', { class: 'auto', onclick: () => pick(null) }, 'Automatic colour') : null
+        )
+      : null
+  )
 }
 
 function viewLabel(view) {
@@ -628,7 +701,105 @@ function mailScreen() {
   ])
 }
 
+// ---------- To and Cc suggestions ----------
+
+let suggestSeq = 0
+let suggestTimer
+
+/**
+ * Asks for people matching the address being typed: at once from the people already seen, then
+ * (after a short pause in typing) from the mailbox's own search. Only the newest ask is shown.
+ */
+function askSuggestions(key, el) {
+  const c = S.compose
+  const { text } = tokenAt(el.value, el.selectionStart ?? el.value.length)
+  clearTimeout(suggestTimer)
+  if (!c || text.trim().length < SUGGEST_FROM) {
+    if (S.suggest) {
+      S.suggest = null
+      render()
+    }
+    return
+  }
+  const seq = ++suggestSeq
+  const input = { accountId: c.accountId, query: text.trim(), exclude: emailsIn(el.value) }
+  const show = (people, remote) => {
+    if (seq !== suggestSeq || S.compose !== c) return
+    // A slow remote answer with nothing new keeps what is shown, without "Searching".
+    if (remote && people.length === 0 && S.suggest?.items.length) {
+      S.suggest = { ...S.suggest, searching: false }
+      render()
+      return
+    }
+    const index = S.suggest?.key === key ? Math.min(S.suggest.index, Math.max(0, people.length - 1)) : 0
+    S.suggest = people.length
+      ? { key, items: people, index, searching: !remote }
+      : remote
+        ? null
+        : { key, items: [], index: 0, searching: true }
+    render()
+  }
+  request('people.suggest', { ...input, remote: false })
+    .then((a) => show(a.people, false))
+    .catch(() => undefined)
+  suggestTimer = setTimeout(() => {
+    request('people.suggest', { ...input, remote: true })
+      .then((a) => show(a.people, true))
+      .catch(() => {
+        if (seq === suggestSeq && S.suggest) {
+          // Nothing found and the search failed: no empty box left behind.
+          S.suggest = S.suggest.items.length ? { ...S.suggest, searching: false } : null
+          render()
+        }
+      })
+  }, 350)
+}
+
+function pickSuggestion(key, person) {
+  const el = document.querySelector(`[data-k="${key}"]`)
+  const c = S.compose
+  if (!el || !c) return
+  const next = pickInto(el.value, el.selectionStart ?? el.value.length, person)
+  el.value = next.value
+  if (key === 'c-to') c.to = next.value
+  else c.cc = next.value
+  S.suggest = null
+  suggestSeq++
+  clearTimeout(suggestTimer)
+  render()
+  el.focus()
+  el.setSelectionRange(next.caret, next.caret)
+}
+
+function suggestionList(key) {
+  const sg = S.suggest
+  if (!sg || sg.key !== key) return null
+  return h(
+    'div',
+    { class: 'suggest', role: 'listbox' },
+    sg.items.map((p, i) =>
+      h(
+        'button',
+        {
+          class: i === sg.index ? 'on' : '',
+          role: 'option',
+          'aria-selected': String(i === sg.index),
+          // mousedown, not click: the field keeps its focus and cursor.
+          onmousedown: (e) => {
+            e.preventDefault()
+            pickSuggestion(key, p)
+          }
+        },
+        h('span', { class: 'name' }, p.name || p.email),
+        p.name ? h('span', { class: 'addr' }, p.email) : null
+      )
+    ),
+    sg.searching ? h('div', { class: 'searching' }, sg.items.length ? 'Searching the mailbox…' : 'Searching…') : null
+  )
+}
+
 function field(label, key, value, onvalue, opts = {}) {
+  const suggests = opts.suggest === true
   const input = h(opts.area ? 'textarea' : 'input', {
     class: opts.area ? 'c-body' : 'c-input',
     key,
@@ -636,11 +807,49 @@ function field(label, key, value, onvalue, opts = {}) {
     value,
     placeholder: opts.placeholder,
     'aria-label': label,
+    autocomplete: suggests ? 'off' : null,
     oninput: (e) => {
       onvalue(e.target.value)
       if (opts.area) autoGrow(e.target)
+      if (suggests) askSuggestions(key, e.target)
+    },
+    onblur: () => {
+      if (!suggests) return
+      // A redraw moves the field and blurs it for a moment: close only if focus really left.
+      setTimeout(() => {
+        if (document.activeElement?.dataset?.k === key || S.suggest?.key !== key) return
+        S.suggest = null
+        suggestSeq++
+        clearTimeout(suggestTimer)
+        render()
+      }, 0)
     },
     onkeydown: (e) => {
+      const sg = S.suggest
+      // Enter that confirms an IME composition (Chinese, Japanese, Korean) is not a pick.
+      if (e.isComposing || e.keyCode === 229) return
+      if (suggests && sg?.key === key && sg.items.length) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          e.preventDefault()
+          const n = sg.items.length
+          sg.index = (sg.index + (e.key === 'ArrowDown' ? 1 : n - 1)) % n
+          render()
+          return
+        }
+        if ((e.key === 'Enter' && !e.metaKey && !e.ctrlKey) || e.key === 'Tab') {
+          e.preventDefault()
+          pickSuggestion(key, sg.items[sg.index])
+          return
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault()
+          S.suggest = null
+          suggestSeq++
+          clearTimeout(suggestTimer)
+          render()
+          return
+        }
+      }
       if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
         e.preventDefault()
         void send(false)
@@ -648,7 +857,7 @@ function field(label, key, value, onvalue, opts = {}) {
     }
   })
   if (opts.area) return input
-  return h('label', { class: 'c-row' }, h('span', { class: 'k' }, label), input)
+  return h('label', { class: 'c-row' }, h('span', { class: 'k' }, label), input, suggests ? suggestionList(key) : null)
 }
 
 function composeScreen() {
@@ -704,8 +913,8 @@ function composeScreen() {
         'div',
         { class: 'compose' },
         fromRow,
-        field('To', 'c-to', c.to, (v) => (c.to = v), { placeholder: 'name@example.com, …' }),
-        field('Cc', 'c-cc', c.cc, (v) => (c.cc = v)),
+        field('To', 'c-to', c.to, (v) => (c.to = v), { placeholder: 'name@example.com, …', suggest: true }),
+        field('Cc', 'c-cc', c.cc, (v) => (c.cc = v), { suggest: true }),
         field('Subject', 'c-subject', c.subject, (v) => (c.subject = v)),
         field('Message', 'c-body', c.body, (v) => (c.body = v), { area: true, placeholder: 'Write your message' }),
         c.reply ? h('div', { class: 'hint' }, `${c.reply.who}'s mail is quoted below your text when it goes out.`) : null
@@ -860,7 +1069,7 @@ function accountsScreen() {
       : h(
           'div',
           { class: 'acct', key: `a-${a.id}` },
-          dot(a.id),
+          colorButton(a),
           h(
             'div',
             { class: 'text' },
@@ -987,8 +1196,9 @@ function render() {
 
 // A click anywhere else closes the menu.
 document.addEventListener('click', () => {
-  if (S.menu) {
+  if (S.menu || S.colorMenu) {
     S.menu = null
+    S.colorMenu = null
     render()
   }
 })

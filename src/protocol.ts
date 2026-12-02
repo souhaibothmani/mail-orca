@@ -31,6 +31,13 @@ declare module 'orca' {
     'mail.setRead': { input: MailRef & { read: boolean }; output: { ok: true } }
     /** A reply's first To, Cc and Subject; `all` also answers everyone else on the mail. */
     'mail.replyTo': { input: MailRef & { all: boolean }; output: { to: string; cc: string; subject: string } }
+    /**
+     * People to suggest in To and Cc for what is typed. `remote: false` answers from the people
+     * already seen, at once; `remote: true` also asks the mailbox's own search (slower).
+     */
+    'people.suggest': { input: { accountId: string; query: string; remote: boolean; exclude: string[] }; output: { people: Person[] } }
+    /** The colour of a mailbox's dot; null goes back to the automatic one. */
+    'account.color': { input: { accountId: string; color: string | null }; output: AccountsState }
     /** Sends now, or saves in the mailbox's real Drafts folder (`draft: true`). */
     'mail.send': { input: Outgoing; output: { ok: true } }
   }
@@ -56,6 +63,8 @@ export type Account = {
   email: string
   name: string
   storedIn: 'keychain' | 'storage'
+  /** The colour you chose for its dot (#rrggbb); absent = the automatic one. */
+  color?: string
 }
 
 /** A login app as the panel sees it: never the secret. */
