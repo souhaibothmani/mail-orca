@@ -1,7 +1,7 @@
 // The few Node built-ins the worker uses (it runs in Orca's Node plugin host). Types only, so the
 // repo needs no @types/node.
 interface Buffer extends Uint8Array {
-  toString(encoding?: 'utf8' | 'base64' | 'latin1'): string
+  toString(encoding?: 'utf8' | 'base64' | 'latin1' | 'hex'): string
 }
 declare const Buffer: {
   from(data: string | Uint8Array, encoding?: 'utf8' | 'base64' | 'latin1'): Buffer

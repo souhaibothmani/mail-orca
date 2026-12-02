@@ -12,7 +12,8 @@ Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailb
 3. **Compose**: From (for a new mail), To, Cc, Subject, the text. **Send** (or Ctrl/Cmd+Enter)
    sends; **Save as draft** puts it in the mailbox's real Drafts folder, so you can finish it in
    Gmail or Outlook. A reply quotes the original under your text and stays in its thread.
-4. **Mailboxes**: add and remove mailboxes, and the one-time setup below.
+4. **Mailboxes**: your mailboxes, and your **login apps** (the setup below). Each login app has its
+   own **Add Gmail** / **Add Outlook** button, **Edit** and **Remove**.
 
 **Archive** means what it means in each mailbox: in Gmail the mail leaves the Inbox (it stays in All
 Mail); in Outlook it moves to the Archive folder. The plugin never deletes mail.
@@ -30,8 +31,11 @@ seen yet. Outlook costs two calls.
 
 ## Set up (once)
 
-The plugin signs in with OAuth, as a desktop mail app does. You need your own app id from Google
-and from Microsoft; the plugin keeps them in its storage (the Google secret in the OS keychain).
+The plugin signs in with OAuth, as a desktop mail app does. You need your own **login app** from
+Google and from Microsoft. You can add as many as you need: one Google login app signs in any
+number of Gmail mailboxes, but a Google Workspace whose admin allows only its own apps needs an
+"Internal" login app made in that Workspace. Each mailbox renews its sign-in through the login app
+it was added with. Client IDs stay in the plugin's storage, Google secrets in the OS keychain.
 
 ### Google (Gmail and Google Workspace)
 
@@ -60,15 +64,21 @@ this client id (Admin console → Security → API controls → App access contr
 
 ### In the panel
 
-1. **Mailboxes → Setup: OAuth apps**: paste the Google client ID and secret and the Microsoft
-   client ID. **Save**.
-2. **Add Gmail** or **Add Outlook**. The browser opens; sign in and allow access.
+1. **Mailboxes → + New login app**: pick Google or Microsoft, give it a name (for example
+   "Personal" or "Acme Workspace"), paste the client ID (and for Google the client secret).
+   **Add login app**. Repeat for each login app.
+2. On a login app, **Add Gmail** or **Add Outlook**. The browser opens; sign in and allow access.
 3. The browser comes back to a local address (`http://127.0.0.1:…` or `http://localhost:…`) that
    the plugin listens on for 10 minutes, and says "Mailbox connected". If the browser shows "can't
    connect" instead, copy the whole address from its address bar into the panel and press
    **Finish**.
 4. Repeat for every mailbox. Each one's refresh token stays in the OS keychain (plugin storage when
    the machine has no keychain). **Remove** forgets it; the mailbox itself is not touched.
+5. A login app with mailboxes cannot be removed: remove its mailboxes first. **Edit** changes its
+   name, client ID or secret (empty fields keep the old value).
+
+From 0.1, the single setup becomes two login apps, "Google" and "Microsoft", on the first start;
+mailboxes added before keep working with them.
 
 ## Install and update
 

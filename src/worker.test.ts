@@ -114,11 +114,20 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
 let restore: (() => void) | null = null
 afterEach(() => restore?.())
 
-const SETUP = { googleClientId: 'gid', googleClientSecret: 'gsecret', microsoftClientId: 'mid' }
+/** Adds one Google and one Microsoft login app; answers their ids. */
+async function addApps(worker: Awaited<ReturnType<typeof mountWorker>>) {
+  await worker.request('app.save', { provider: 'gmail', label: 'Personal', clientId: 'gid', clientSecret: 'gsecret' })
+  const st = await worker.request('app.save', { provider: 'outlook', label: 'Microsoft', clientId: 'mid' })
+  const id = (p: string) => st.apps.find((a) => a.provider === p)?.id ?? ''
+  return { gmail: id('gmail'), outlook: id('outlook') }
+}
+
+const appIdOf = async (worker: Awaited<ReturnType<typeof mountWorker>>, provider: string) =>
+  (await worker.request('accounts.list')).apps.find((a) => a.provider === provider)?.id ?? ''
 
 /** Connects one mailbox through the paste path (the address the browser lands on). */
 async function connect(worker: Awaited<ReturnType<typeof mountWorker>>, provider: 'gmail' | 'outlook') {
-  const { flowId, url } = await worker.request('account.start', { provider })
+  const { flowId, url } = await worker.request('account.start', { appId: await appIdOf(worker, provider) })
   const state = new URL(url).searchParams.get('state')
   const redirect = new URL(url).searchParams.get('redirect_uri')
   return worker.request('account.finish', { flowId, redirect: `${redirect}?state=${state}&code=c-${provider}` })
@@ -129,7 +138,7 @@ async function ready(options: { gmailRevoked?: boolean; keychain?: boolean } = {
   restore = api.restore
   const host = mockHost(options.keychain ? { results: { 'secrets.protection': { status: 'os-keyring' } } } : {})
   const worker = await mountWorker(main, { host })
-  await worker.request('setup.save', SETUP)
+  await addApps(worker)
   await connect(worker, 'gmail')
   await connect(worker, 'outlook')
   return { api, host, worker }
@@ -141,13 +150,19 @@ test('setup and sign-in: PKCE address, code exchange, refresh token kept in the 
   const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
   const worker = await mountWorker(main, { host })
   let st = await worker.request('accounts.list')
-  assert.deepEqual(st.setup, { gmail: false, outlook: false })
-  await assert.rejects(worker.request('account.start', { provider: 'gmail' }), /Set up the Google app/)
-  st = await worker.request('setup.save', SETUP)
-  assert.deepEqual(st.setup, { gmail: true, outlook: true })
-  assert.equal(host.data().secrets['google.secret'], 'gsecret')
+  assert.deepEqual(st.apps, [])
+  await assert.rejects(worker.request('account.start', { appId: 'nope' }), /login app is gone/)
+  await assert.rejects(worker.request('app.save', { provider: 'gmail', label: 'X', clientId: 'gid' }), /needs its client secret/)
+  const ids = await addApps(worker)
+  st = await worker.request('accounts.list')
+  assert.deepEqual(st.apps.map((a) => [a.provider, a.label, a.clientId, a.hasSecret]), [
+    ['gmail', 'Personal', 'gid', true],
+    ['outlook', 'Microsoft', 'mid', true]
+  ])
+  assert.equal(JSON.stringify(st).includes('gsecret'), false, 'the panel never sees the secret')
+  assert.equal(host.data().secrets[`app.${ids.gmail}.secret`], 'gsecret')
 
-  const { flowId, url } = await worker.request('account.start', { provider: 'gmail' })
+  const { flowId, url } = await worker.request('account.start', { appId: ids.gmail })
   const u = new URL(url)
   assert.equal(u.origin + u.pathname, 'https://accounts.google.com/o/oauth2/v2/auth')
   assert.equal(u.searchParams.get('code_challenge_method'), 'S256')
@@ -293,8 +308,7 @@ test('the browser coming back to the local port finishes the sign-in by itself',
   const api = fakeMail()
   restore = api.restore
   const worker = await mountWorker(main, { host: mockHost() })
-  await worker.request('setup.save', SETUP)
-  const { flowId, url } = await worker.request('account.start', { provider: 'outlook' })
+  const { flowId, url } = await worker.request('account.start', { appId: (await addApps(worker)).outlook })
   const u = new URL(url)
   const redirect = u.searchParams.get('redirect_uri') ?? ''
   assert.match(redirect, /^http:\/\/localhost:\d+\/$/)
@@ -314,8 +328,7 @@ test('the local port ignores requests of other sign-ins and odd addresses, and s
   const api = fakeMail()
   restore = api.restore
   const worker = await mountWorker(main, { host: mockHost() })
-  await worker.request('setup.save', SETUP)
-  const { url } = await worker.request('account.start', { provider: 'gmail' })
+  const { url } = await worker.request('account.start', { appId: (await addApps(worker)).gmail })
   const u = new URL(url)
   const base = u.searchParams.get('redirect_uri') ?? ''
   const wrong = await api.realFetch(`${base}?error=access_denied&error_description=<b>x</b>`)
@@ -340,5 +353,101 @@ test('a mailbox removed while its token renews keeps no token', async () => {
   await pending
   await new Promise((r) => setTimeout(r, 0))
   assert.equal(host.data().storage['token.outlook:me@outlook.com'], undefined)
+  await worker.deactivate()
+})
+
+test('several Google login apps: each mailbox signs in and renews through its own', async () => {
+  const api = fakeMail()
+  restore = api.restore
+  const worker = await mountWorker(main, { host: mockHost() })
+  await worker.request('app.save', { provider: 'gmail', label: 'Personal', clientId: 'gid-1', clientSecret: 's1' })
+  let st = await worker.request('app.save', { provider: 'gmail', label: 'Acme Workspace', clientId: 'gid-2', clientSecret: 's2' })
+  const acme = st.apps.find((a) => a.label === 'Acme Workspace')?.id ?? ''
+  await assert.rejects(worker.request('app.save', { provider: 'gmail', label: 'Dup', clientId: 'gid-1', clientSecret: 'x' }), /already in the login app "Personal"/)
+
+  const { flowId, url } = await worker.request('account.start', { appId: acme })
+  const u = new URL(url)
+  assert.equal(u.searchParams.get('client_id'), 'gid-2')
+  st = await worker.request('account.finish', { flowId, redirect: `${u.searchParams.get('redirect_uri')}?state=${u.searchParams.get('state')}&code=c` })
+  assert.equal(st.accounts[0].appId, acme)
+  const exchange = api.calls.find((c) => c.url.includes('oauth2.googleapis.com'))?.body as Record<string, string>
+  assert.deepEqual([exchange.client_id, exchange.client_secret], ['gid-2', 's2'])
+
+  // A new worker has only the refresh token: the renewal uses the same app.
+  const host = worker.host
+  await worker.deactivate()
+  const fresh = await mountWorker(main, { host })
+  await fresh.request('inbox.load', { fresh: true })
+  const renew = api.calls.filter((c) => c.url.includes('oauth2.googleapis.com')).at(-1)?.body as Record<string, string>
+  assert.deepEqual([renew.grant_type, renew.client_id, renew.client_secret], ['refresh_token', 'gid-2', 's2'])
+
+  // An app in use cannot go; renaming it keeps its id and secret.
+  await assert.rejects(fresh.request('app.remove', { appId: acme }), /Remove its mailboxes first: Me@Gmail.com/)
+  st = await fresh.request('app.save', { id: acme, provider: 'gmail', label: 'Acme', clientId: '' })
+  assert.deepEqual(st.apps.find((a) => a.id === acme), { id: acme, provider: 'gmail', label: 'Acme', clientId: 'gid-2', hasSecret: true })
+  await fresh.request('account.remove', { accountId: st.accounts[0].id })
+  st = await fresh.request('app.remove', { appId: acme })
+  assert.deepEqual(st.apps.map((a) => a.label), ['Personal'])
+  assert.equal(host.data().storage[`app.${acme}.secret`], undefined)
+  await fresh.deactivate()
+})
+
+test('the single setup of 0.1 becomes two login apps, and its mailboxes keep working', async () => {
+  const api = fakeMail()
+  restore = api.restore
+  const host = mockHost({
+    storage: {
+      setup: { googleClientId: 'old-gid', microsoftClientId: 'old-mid' },
+      'google.secret': 'old-secret',
+      accounts: [{ id: 'gmail:me@gmail.com', provider: 'gmail', email: 'me@gmail.com', name: 'Me', storedIn: 'storage' }],
+      'token.gmail:me@gmail.com': 'gr'
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const st = await worker.request('accounts.list')
+  assert.deepEqual(st.apps.map((a) => [a.id, a.label, a.clientId, a.hasSecret]), [
+    ['google-1', 'Google', 'old-gid', true],
+    ['microsoft-1', 'Microsoft', 'old-mid', true]
+  ])
+  assert.equal(host.data().storage.setup, undefined)
+  assert.equal(host.data().storage['google.secret'], undefined)
+  assert.equal((host.data().storage.accounts as { appId: string }[])[0].appId, 'google-1', 'the 0.1 mailbox is tied to its app')
+
+  // A second Google app, then a rename of the first: the 0.1 mailbox still renews with the old app.
+  await worker.request('app.save', { provider: 'gmail', label: 'Acme', clientId: 'acme-gid', clientSecret: 'acme-s' })
+  const renamed = await worker.request('app.save', { id: 'google-1', provider: 'gmail', label: 'Personal', clientId: '' })
+  assert.deepEqual(renamed.apps.map((a) => a.label), ['Personal', 'Microsoft', 'Acme'], 'an edit keeps the order')
+  await assert.rejects(worker.request('app.remove', { appId: 'google-1' }), /Remove its mailboxes first/)
+  await assert.rejects(worker.request('app.save', { id: 'google-1', provider: 'gmail', label: 'P', clientId: 'other' }), /to change the client ID/)
+  const data = await worker.request('inbox.load', { fresh: true })
+  assert.equal(data.boxes[0].error, null)
+  const renew = api.calls.find((c) => c.url.includes('oauth2.googleapis.com'))?.body as Record<string, string>
+  assert.deepEqual([renew.client_id, renew.client_secret], ['old-gid', 'old-secret'])
+  await worker.deactivate()
+})
+
+test('login apps: parallel saves keep both; an app removed during sign-in leaves no mailbox', async () => {
+  const api = fakeMail()
+  restore = api.restore
+  const host = mockHost({ results: { 'secrets.protection': { status: 'os-keyring' } } })
+  const worker = await mountWorker(main, { host })
+  const [a, b] = await Promise.all([
+    worker.request('app.save', { provider: 'gmail', label: 'One', clientId: 'g-1', clientSecret: 's-1' }),
+    worker.request('app.save', { provider: 'gmail', label: 'Two', clientId: 'g-2', clientSecret: 's-2' })
+  ])
+  void a
+  assert.deepEqual(b.apps.map((x) => x.label).sort(), ['One', 'Two'])
+  const two = b.apps.find((x) => x.label === 'Two')?.id ?? ''
+  assert.equal(host.data().secrets[`app.${two}.secret`], 's-2')
+
+  const { flowId, url } = await worker.request('account.start', { appId: two })
+  await worker.request('app.remove', { appId: two })
+  const u = new URL(url)
+  await assert.rejects(
+    worker.request('account.finish', { flowId, redirect: `${u.searchParams.get('redirect_uri')}?state=${u.searchParams.get('state')}&code=c` }),
+    /login app changed during sign-in/
+  )
+  assert.deepEqual((await worker.request('accounts.list')).accounts, [])
+  assert.ok(worker.posts.some((p) => p.event === 'accounts.changed'), 'other panels hear app changes')
   await worker.deactivate()
 })

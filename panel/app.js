@@ -20,7 +20,8 @@ const ICONS = {
   unread: '<rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/>',
   read: '<path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-6a2 2 0 0 1 2.4 0l8 6Z"/><path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10"/>',
   chevron: '<path d="m6 9 6 6 6-6"/>',
-  users: '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+  users:
+    '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
   clip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
@@ -90,8 +91,9 @@ const S = {
   /** A sign-in on its way: { flowId, provider, url, paste } */
   flow: null,
   removeArmed: null,
-  setupOpen: false,
-  setup: { googleClientId: '', googleClientSecret: '', microsoftClientId: '' },
+  /** The login app form: null when closed; `id` when it edits one. */
+  appForm: null,
+  appRemoveArmed: null,
   loadingMore: false
 }
 
@@ -173,7 +175,9 @@ function applyChange({ accountId, id, archived, unread }) {
       let count = b.unread
       if (count !== null && was.unread && (archived || unread === false)) count = Math.max(0, count - 1)
       if (count !== null && !was.unread && unread === true) count += 1
-      const mails = archived ? b.mails.filter((m) => m.id !== id) : b.mails.map((m) => (m.id === id && unread !== undefined ? { ...m, unread } : m))
+      const mails = archived
+        ? b.mails.filter((m) => m.id !== id)
+        : b.mails.map((m) => (m.id === id && unread !== undefined ? { ...m, unread } : m))
       return { ...b, mails, unread: count }
     })
   }
@@ -278,10 +282,10 @@ async function send(draft) {
 
 // ---------- mailboxes ----------
 
-async function startSignIn(provider) {
-  const answer = await run(() => request('account.start', { provider }))
+async function startSignIn(app) {
+  const answer = await run(() => request('account.start', { appId: app.id }))
   if (!answer) return
-  S.flow = { flowId: answer.flowId, provider, url: answer.url, paste: '' }
+  S.flow = { flowId: answer.flowId, provider: app.provider, label: app.label, url: answer.url, paste: '' }
   render()
   const opened = await orca.shell?.openExternal(answer.url).catch(() => null)
   if (opened && opened.opened === false) S.error = 'The browser did not open. Copy the link below and open it yourself.'
@@ -307,14 +311,28 @@ async function removeAccount(id) {
   render()
 }
 
-async function saveSetup() {
-  const answer = await run(() => request('setup.save', S.setup))
+async function saveApp() {
+  const f = S.appForm
+  // Enter in a field while a save is on its way does nothing (the button is off too).
+  if (!f || busy()) return
+  const input = { provider: f.provider, label: f.label, clientId: f.locked ? '' : f.clientId }
+  if (f.id) input.id = f.id
+  if (f.provider === 'gmail' && f.clientSecret) input.clientSecret = f.clientSecret
+  const answer = await run(() => request('app.save', input))
   if (!answer) return
   S.state = answer
-  S.setup = { googleClientId: '', googleClientSecret: '', microsoftClientId: '' }
-  S.setupOpen = false
-  notify('Setup saved')
+  S.appForm = null
+  notify(f.id ? 'Login app saved' : 'Login app added')
 }
+
+async function removeApp(id) {
+  const answer = await run(() => request('app.remove', { appId: id }))
+  S.appRemoveArmed = null
+  if (answer) S.state = answer
+  render()
+}
+
+const newAppForm = (provider = 'gmail') => ({ provider, label: '', clientId: '', clientSecret: '' })
 
 // ---------- the mail body (see mailbody.js) ----------
 
@@ -349,7 +367,11 @@ function banners() {
           { class: 'banner error' },
           icon('alert'),
           h('div', { class: 'msg' }, S.error),
-          h('button', { class: 'icon-btn', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: () => ((S.error = null), render()) }, icon('x'))
+          h(
+            'button',
+            { class: 'icon-btn', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: () => ((S.error = null), render()) },
+            icon('x')
+          )
         )
       : null,
     S.notice ? h('div', { class: 'banner ok' }, icon('check'), h('div', { class: 'msg' }, S.notice)) : null
@@ -518,7 +540,11 @@ function inboxScreen() {
         ? h('div', { class: 'empty' }, 'Inbox zero. Nothing here.')
         : mails.map(mailRow),
     S.data && more
-      ? h('button', { class: 'more', key: 'more', disabled: S.loadingMore, onclick: loadMore }, S.loadingMore ? 'Loading…' : 'Load older mail')
+      ? h(
+          'button',
+          { class: 'more', key: 'more', disabled: S.loadingMore, onclick: loadMore },
+          S.loadingMore ? 'Loading…' : 'Load older mail'
+        )
       : null
   ])
 }
@@ -535,7 +561,14 @@ function people(label, list) {
 
 function mailScreen() {
   const m = S.mail
-  if (!m) return page([h('div', { class: 'bar' }, backButton('Inbox', () => go('inbox')))])
+  if (!m)
+    return page([
+      h(
+        'div',
+        { class: 'bar' },
+        backButton('Inbox', () => go('inbox'))
+      )
+    ])
   const account = accountOf(m.accountId)
   const actions = h(
     'div',
@@ -553,7 +586,11 @@ function mailScreen() {
     })
   )
   return page([
-    h('div', { class: 'bar' }, backButton(viewLabel(S.view), () => go('inbox'))),
+    h(
+      'div',
+      { class: 'bar' },
+      backButton(viewLabel(S.view), () => go('inbox'))
+    ),
     banners(),
     h('h1', { class: 'subject' }, m.subject || '(no subject)'),
     h(
@@ -568,7 +605,9 @@ function mailScreen() {
       people('To', m.to),
       people('Cc', m.cc),
       h('div', { class: 'meta-line' }, h('span', { class: 'k' }, 'Date'), h('span', { class: 'v' }, fullDate(m.date))),
-      account ? h('div', { class: 'meta-line' }, h('span', { class: 'k' }, 'In'), h('span', { class: 'v' }, dot(account.id), account.email)) : null
+      account
+        ? h('div', { class: 'meta-line' }, h('span', { class: 'k' }, 'In'), h('span', { class: 'v' }, dot(account.id), account.email))
+        : null
     ),
     actions,
     S.mailLoading ? [h('div', { class: 'skeleton tall' }), h('div', { class: 'skeleton' })] : S.bodyEl,
@@ -576,8 +615,14 @@ function mailScreen() {
       ? h(
           'div',
           { class: 'files' },
-          h('div', { class: 'k' }, `${m.files.length} attachment${m.files.length > 1 ? 's' : ''} (open the mail in ${providerName(account?.provider)} to download)`),
-          m.files.map((f) => h('div', { class: 'file' }, icon('clip'), h('span', { class: 'name' }, f.name), h('span', { class: 'size' }, sizeLabel(f.size))))
+          h(
+            'div',
+            { class: 'k' },
+            `${m.files.length} attachment${m.files.length > 1 ? 's' : ''} (open the mail in ${providerName(account?.provider)} to download)`
+          ),
+          m.files.map((f) =>
+            h('div', { class: 'file' }, icon('clip'), h('span', { class: 'name' }, f.name), h('span', { class: 'size' }, sizeLabel(f.size)))
+          )
         )
       : null
   ])
@@ -608,14 +653,26 @@ function field(label, key, value, onvalue, opts = {}) {
 
 function composeScreen() {
   const c = S.compose
-  if (!c) return page([h('div', { class: 'bar' }, backButton('Inbox', () => go('inbox')))])
+  if (!c)
+    return page([
+      h(
+        'div',
+        { class: 'bar' },
+        backButton('Inbox', () => go('inbox'))
+      )
+    ])
   const cancel = () => {
     const back = c.from === 'mail' && S.mail ? 'mail' : 'inbox'
     S.compose = null
     go(back)
   }
   const fromRow = c.reply
-    ? h('div', { class: 'c-row' }, h('span', { class: 'k' }, 'From'), h('span', { class: 'v' }, dot(c.accountId), accountOf(c.accountId)?.email ?? ''))
+    ? h(
+        'div',
+        { class: 'c-row' },
+        h('span', { class: 'k' }, 'From'),
+        h('span', { class: 'v' }, dot(c.accountId), accountOf(c.accountId)?.email ?? '')
+      )
     : h(
         'label',
         { class: 'c-row' },
@@ -657,14 +714,140 @@ function composeScreen() {
     [
       h('button', { class: 'btn ghost', disabled: c.sending, onclick: () => send(true) }, 'Save as draft'),
       h('div', { class: 'spacer' }),
-      h('button', { class: 'btn primary', disabled: c.sending, title: 'Send (Ctrl/Cmd+Enter)', onclick: () => send(false) }, c.sending ? 'Working…' : 'Send')
+      h(
+        'button',
+        { class: 'btn primary', disabled: c.sending, title: 'Send (Ctrl/Cmd+Enter)', onclick: () => send(false) },
+        c.sending ? 'Working…' : 'Send'
+      )
     ]
+  )
+}
+
+const appName = (a) => `${a.provider === 'gmail' ? 'Google' : 'Microsoft'} · ${a.label}`
+
+/** The start of a client ID, enough to tell two apps apart (Google ids all end the same way). */
+const idTail = (id) => (id.length > 20 ? `${id.slice(0, 20)}…` : id)
+
+function appForm() {
+  const f = S.appForm
+  const editing = !!f.id
+  const input = (label, key, opts = {}) =>
+    h(
+      'label',
+      { class: 'c-row' },
+      h('span', { class: 'k wide' }, label),
+      h('input', {
+        class: 'c-input',
+        key: `app-${key}`,
+        keep: true,
+        type: opts.secret ? 'password' : 'text',
+        value: f[key],
+        placeholder: opts.placeholder,
+        oninput: (e) => (f[key] = e.target.value),
+        onkeydown: (e) => e.key === 'Enter' && saveApp()
+      })
+    )
+  return h(
+    'div',
+    { class: 'flow' },
+    h('b', {}, editing ? `Edit ${f.saved}` : 'New login app'),
+    editing
+      ? null
+      : h(
+          'div',
+          { class: 'seg', role: 'radiogroup', 'aria-label': 'Kind' },
+          ['gmail', 'outlook'].map((p) =>
+            h(
+              'button',
+              {
+                class: f.provider === p ? 'on' : '',
+                role: 'radio',
+                'aria-checked': String(f.provider === p),
+                onclick: () => ((f.provider = p), render())
+              },
+              p === 'gmail' ? 'Google' : 'Microsoft'
+            )
+          )
+        ),
+    input('Name', 'label', { placeholder: f.provider === 'gmail' ? 'e.g. Personal, Acme Workspace' : 'e.g. Outlook' }),
+    // Tokens belong to the client ID: with mailboxes on it, only the name and secret can change.
+    f.locked ? null : input('Client ID', 'clientId', { placeholder: editing ? 'leave empty to keep' : '' }),
+    f.provider === 'gmail'
+      ? input('Client secret', 'clientSecret', { secret: true, placeholder: editing ? 'leave empty to keep' : '' })
+      : null,
+    f.locked ? h('p', { class: 'hint' }, 'Its mailboxes are tied to this client ID. To use another one, remove them first.') : null,
+    h('p', { class: 'hint' }, 'The README of the plugin has the steps. The secret goes to the keychain; the panel never shows it again.'),
+    h(
+      'div',
+      { class: 'row-btns' },
+      h('button', { class: 'btn primary', disabled: busy(), onclick: saveApp }, editing ? 'Save' : 'Add login app'),
+      // With no login app yet the form is all there is: no Cancel.
+      (S.state?.apps ?? []).length ? h('button', { class: 'btn ghost', onclick: () => ((S.appForm = null), render()) }, 'Cancel') : null
+    )
+  )
+}
+
+function appRow(a) {
+  if (S.appRemoveArmed === a.id)
+    return h(
+      'div',
+      { class: 'ask', key: `arm-${a.id}` },
+      h('span', { class: 'q' }, `Remove the login app ${a.label}?`),
+      h('button', { class: 'btn ghost', onclick: () => ((S.appRemoveArmed = null), render()) }, 'Cancel'),
+      h('button', { class: 'btn danger', disabled: busy(), onclick: () => removeApp(a.id) }, 'Remove')
+    )
+  const users = accounts().filter((m) => m.appId === a.id).length
+  return h(
+    'div',
+    { class: 'app', key: `app-${a.id}` },
+    h(
+      'div',
+      { class: 'text' },
+      h('div', { class: 'label' }, appName(a)),
+      h(
+        'div',
+        { class: 'sub' },
+        `${idTail(a.clientId)} · ${users} mailbox${users === 1 ? '' : 'es'}`,
+        a.hasSecret ? null : h('span', { class: 'bad' }, ' · client secret missing')
+      )
+    ),
+    h(
+      'div',
+      { class: 'app-btns' },
+      h(
+        'button',
+        { class: 'btn primary', disabled: busy() || !a.hasSecret, onclick: () => startSignIn(a) },
+        a.provider === 'gmail' ? 'Add Gmail' : 'Add Outlook'
+      ),
+      h(
+        'button',
+        {
+          class: 'btn ghost',
+          onclick: () => {
+            S.appForm = {
+              id: a.id,
+              provider: a.provider,
+              label: a.label,
+              saved: appName(a),
+              locked: users > 0,
+              clientId: '',
+              clientSecret: ''
+            }
+            render()
+          }
+        },
+        'Edit'
+      ),
+      h('button', { class: 'btn ghost', onclick: () => ((S.appRemoveArmed = a.id), render()) }, 'Remove')
+    )
   )
 }
 
 function accountsScreen() {
   const st = S.state
   const list = accounts()
+  const apps = st?.apps ?? []
+  const appOfAccount = (m) => apps.find((a) => a.id === m.appId)
   const rows = list.map((a) =>
     S.removeArmed === a.id
       ? h(
@@ -678,7 +861,12 @@ function accountsScreen() {
           'div',
           { class: 'acct', key: `a-${a.id}` },
           dot(a.id),
-          h('div', { class: 'text' }, h('div', { class: 'label' }, a.email), h('div', { class: 'sub' }, `${providerName(a.provider)}${a.name ? ` · ${a.name}` : ''}`)),
+          h(
+            'div',
+            { class: 'text' },
+            h('div', { class: 'label' }, a.email),
+            h('div', { class: 'sub' }, [...new Set([providerName(a.provider), appOfAccount(a)?.label, a.name])].filter(Boolean).join(' · '))
+          ),
           h('button', { class: 'btn ghost', onclick: () => ((S.removeArmed = a.id), render()) }, 'Remove')
         )
   )
@@ -686,12 +874,12 @@ function accountsScreen() {
     ? h(
         'div',
         { class: 'flow' },
-        h('b', {}, `Signing in to ${providerName(S.flow.provider)}…`),
+        h('b', {}, `Signing in with ${S.flow.label}…`),
         h('p', {}, 'Allow access in the browser. This page updates by itself when it is done.'),
         h(
           'p',
           { class: 'hint' },
-          "If the browser shows \"can't connect\" or \"site can't be reached\", copy the whole address from its address bar and paste it here:"
+          'If the browser shows "can\'t connect" or "site can\'t be reached", copy the whole address from its address bar and paste it here:'
         ),
         h('input', {
           class: 'field',
@@ -711,55 +899,34 @@ function accountsScreen() {
         )
       )
     : null
-  const setupField = (label, key, secret) =>
-    h(
-      'label',
-      { class: 'c-row' },
-      h('span', { class: 'k wide' }, label),
-      h('input', {
-        class: 'c-input',
-        key: `s-${key}`,
-        keep: true,
-        type: secret ? 'password' : 'text',
-        value: S.setup[key],
-        placeholder: 'leave empty to keep',
-        oninput: (e) => (S.setup[key] = e.target.value)
-      })
-    )
-  const setupOpen = S.setupOpen || (st && !st.setup.gmail && !st.setup.outlook)
+  // No app yet: the form is open, as there is nothing else to do.
+  if (st && apps.length === 0 && !S.appForm) S.appForm = newAppForm()
   return page([
-    h('div', { class: 'bar' }, backButton('Inbox', () => go('inbox'))),
-    h('h1', { class: 'flat' }, 'Mailboxes'),
-    banners(),
-    rows.length ? rows : h('div', { class: 'hint' }, 'No mailbox yet.'),
     h(
       'div',
-      { class: 'row-btns' },
-      h('button', { class: 'btn primary', disabled: !st?.setup.gmail || busy(), onclick: () => startSignIn('gmail') }, 'Add Gmail'),
-      h('button', { class: 'btn primary', disabled: !st?.setup.outlook || busy(), onclick: () => startSignIn('outlook') }, 'Add Outlook')
+      { class: 'bar' },
+      backButton('Inbox', () => go('inbox'))
     ),
-    st && (!st.setup.gmail || !st.setup.outlook)
-      ? h('div', { class: 'hint' }, `${[!st.setup.gmail ? 'Gmail' : null, !st.setup.outlook ? 'Outlook' : null].filter(Boolean).join(' and ')} needs the setup below first.`)
-      : null,
-    flow,
-    h(
-      'button',
-      { class: `section${setupOpen ? ' open' : ''}`, onclick: () => ((S.setupOpen = !setupOpen), render()) },
-      icon('chevron'),
-      'Setup: OAuth apps',
-      st ? h('span', { class: 'num' }, `Google ${st.setup.gmail ? 'ready' : 'missing'} · Microsoft ${st.setup.outlook ? 'ready' : 'missing'}`) : null
-    ),
-    setupOpen
-      ? h(
+    h('h1', { class: 'flat' }, 'Mailboxes'),
+    banners(),
+    rows.length
+      ? rows
+      : h(
           'div',
-          { class: 'setup' },
-          h('p', { class: 'hint' }, 'One time. The README of the plugin has the steps. Ids stay in plugin storage, the Google secret in the keychain.'),
-          setupField('Google client ID', 'googleClientId'),
-          setupField('Google client secret', 'googleClientSecret', true),
-          setupField('Microsoft client ID', 'microsoftClientId'),
-          h('div', { class: 'row-btns' }, h('button', { class: 'btn primary', disabled: busy(), onclick: saveSetup }, 'Save'))
+          { class: 'hint' },
+          apps.length ? 'No mailbox yet. Add one with a login app below.' : 'No mailbox yet. Add a login app first.'
+        ),
+    flow,
+    h('h2', { class: 'sec' }, 'Login apps', h('span', { class: 'num' }, String(apps.length))),
+    h('p', { class: 'hint' }, 'One Google app can sign in many Gmail mailboxes. Add another when a Google Workspace needs its own app.'),
+    apps.map(appRow),
+    S.appForm
+      ? appForm()
+      : h(
+          'div',
+          { class: 'row-btns' },
+          h('button', { class: 'btn ghost', onclick: () => ((S.appForm = newAppForm()), render()) }, '+ New login app')
         )
-      : null
   ])
 }
 

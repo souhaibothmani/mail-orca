@@ -883,3 +883,77 @@ select.c-input option {
 .ask .q {
   white-space: normal;
 }
+
+h2.sec {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 22px 0 2px;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+h2.sec .num,
+.sub .bad,
+.bad {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.sub .bad {
+  color: var(--danger);
+}
+
+.acct .btn {
+  flex: none;
+}
+
+.seg {
+  display: inline-flex;
+  margin: 10px 0 4px;
+  padding: 2px;
+  border-radius: var(--radius);
+  background: var(--soft);
+}
+
+.seg button {
+  padding: 4px 12px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.seg button.on {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.app {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.app .label,
+.app .sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app .sub {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.app-btns {
+  display: flex;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.app-btns .btn.ghost:last-child {
+  margin-left: auto;
+}
+
+.flow > b {
+  display: block;
+}

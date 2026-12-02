@@ -14,10 +14,14 @@ const m = (accountId, id, name, email, subject, snippet, ago, unread = false, at
 const G = 'gmail:sam.rivers@example.com', O = 'outlook:sam.rivers@example.org'
 const state = {
   accounts: [
-    { id: G, provider: 'gmail', email: 'sam.rivers@example.com', name: 'Sam Rivers', storedIn: 'keychain' },
-    { id: O, provider: 'outlook', email: 'sam.rivers@example.org', name: 'Sam Rivers', storedIn: 'keychain' }
+    { id: G, provider: 'gmail', appId: 'google-a', email: 'sam.rivers@example.com', name: 'Sam Rivers', storedIn: 'keychain' },
+    { id: O, provider: 'outlook', appId: 'microsoft-a', email: 'sam.rivers@example.org', name: 'Sam Rivers', storedIn: 'keychain' }
   ],
-  setup: { gmail: true, outlook: true }
+  apps: [
+    { id: 'google-a', provider: 'gmail', label: 'Personal', clientId: '123456789012-abcdefghijklmnop.apps.googleusercontent.com', hasSecret: true },
+    { id: 'google-b', provider: 'gmail', label: 'Acme Workspace', clientId: '987654321098-zyxwvutsrqponmlk.apps.googleusercontent.com', hasSecret: true },
+    { id: 'microsoft-a', provider: 'outlook', label: 'Outlook', clientId: '00000000-1111-2222-3333-444444444444', hasSecret: true }
+  ]
 }
 const data = {
   loadedAt: 1,
@@ -48,7 +52,8 @@ const answers = {
   'mail.setRead': () => ({ ok: true }),
   'mail.replyTo': (r) => ({ to: 'Nora Vale <nora@acme.test>', cc: '', subject: 'Re: Q1 plan: numbers for Thursday' }),
   'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
-  'setup.save': () => state,
+  'app.save': (p) => { window.__appSaved = p; return state },
+  'app.remove': () => state,
   'account.start': () => ({ flowId: 'f1', url: 'https://accounts.google.com/o/oauth2/v2/auth?x=1' }),
   'account.finish': () => state,
   'account.remove': () => state

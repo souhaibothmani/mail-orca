@@ -1,6 +1,7 @@
 // The plugin's worker: the only part that talks to Google and Microsoft (panel frames have no
 // network). Orca starts it on the panel's first request; it is a plain Node process, so an
 // unhandled rejection stops it: every promise started here ends in a catch.
+import { randomBytes } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refreshTokens } from './oauth'
 import type { Flow, Listener, OAuthApp, Tokens } from './oauth'
@@ -15,12 +16,16 @@ import type {
   MailSummary,
   Outgoing,
   Provider,
-  SetupInput
+  AppInput,
+  LoginApp
 } from './protocol'
 
 const ACCOUNTS_KEY = 'accounts'
-const SETUP_KEY = 'setup'
-const GOOGLE_SECRET_KEY = 'google.secret'
+const APPS_KEY = 'apps'
+const appSecretKey = (appId: string) => `app.${appId}.secret`
+/** Before 0.2: one Google and one Microsoft app, kept here. Read once, then moved to APPS_KEY. */
+const OLD_SETUP_KEY = 'setup'
+const OLD_GOOGLE_SECRET_KEY = 'google.secret'
 const INBOX_KEY = 'inbox'
 const tokenKey = (accountId: string) => `token.${accountId}`
 
@@ -36,7 +41,8 @@ const KEPT_PER_BOX = 200
 const OLDER_KEPT_MS = 10 * 60_000
 
 type Fail = Error & { code?: string; status?: number }
-type Setup = { googleClientId: string; microsoftClientId: string }
+/** A login app as kept: the secret is not here, it is in the keychain. */
+type StoredApp = { id: string; provider: Provider; label: string; clientId: string }
 
 function isInbox(value: unknown): value is InboxData {
   const d = value as InboxData | null
@@ -82,20 +88,73 @@ export default function activate(orca: OrcaWorkerApi): void {
     await orca.storage.delete(key)
   }
 
-  async function setup(): Promise<Setup> {
-    const s = (await orca.storage.get(SETUP_KEY)) as Partial<Setup> | null
-    return { googleClientId: s?.googleClientId ?? '', microsoftClientId: s?.microsoftClientId ?? '' }
+  /**
+   * The login apps. The first read after 0.1 turns the old single setup into two apps
+   * ("Google" and "Microsoft") and ties every mailbox of 0.1 to the one of its kind, so they keep
+   * working. A cleanup that failed half way is finished on the next start.
+   */
+  let migrating: Promise<void> | null = null
+  async function apps(): Promise<StoredApp[]> {
+    migrating ??= (async () => {
+      const old = (await orca.storage.get(OLD_SETUP_KEY)) as { googleClientId?: string; microsoftClientId?: string } | null
+      if (Array.isArray(await orca.storage.get(APPS_KEY))) {
+        if (old) {
+          await orca.storage.delete(OLD_SETUP_KEY)
+          await dropSecret(OLD_GOOGLE_SECRET_KEY)
+        }
+        return
+      }
+      const list: StoredApp[] = []
+      if (old?.googleClientId) {
+        list.push({ id: 'google-1', provider: 'gmail', label: 'Google', clientId: old.googleClientId })
+        const secret = await getSecret(OLD_GOOGLE_SECRET_KEY)
+        if (secret) await putSecret(appSecretKey('google-1'), secret)
+      }
+      if (old?.microsoftClientId) list.push({ id: 'microsoft-1', provider: 'outlook', label: 'Microsoft', clientId: old.microsoftClientId })
+      // Mailboxes first: once APPS_KEY exists this step never runs again.
+      const tied = (await accounts()).map((a) => (a.appId ? a : { ...a, appId: a.provider === 'gmail' ? 'google-1' : 'microsoft-1' }))
+      await orca.storage.set(ACCOUNTS_KEY, tied as unknown as never)
+      await orca.storage.set(APPS_KEY, list as unknown as never)
+      if (old) {
+        await orca.storage.delete(OLD_SETUP_KEY)
+        await dropSecret(OLD_GOOGLE_SECRET_KEY)
+      }
+    })().catch((e: Error) => {
+      migrating = null
+      throw e
+    })
+    await migrating
+    const v = await orca.storage.get(APPS_KEY)
+    return Array.isArray(v) ? (v as unknown as StoredApp[]) : []
   }
 
-  async function app(provider: Provider): Promise<OAuthApp> {
-    const s = await setup()
-    if (provider === 'gmail') {
-      const secret = await getSecret(GOOGLE_SECRET_KEY)
-      if (!s.googleClientId || !secret) throw fail('invalid_params', 'Set up the Google app first (Accounts → Setup).')
-      return { clientId: s.googleClientId, clientSecret: secret }
+  /** The app id and secret for a sign-in or a renewal. */
+  async function oauthApp(appId: string): Promise<{ app: StoredApp; oauth: OAuthApp }> {
+    const app = (await apps()).find((a) => a.id === appId)
+    if (!app) throw fail('invalid_params', 'This login app is gone. Add it again in Mailboxes, then sign in again.')
+    if (app.provider === 'outlook') return { app, oauth: { clientId: app.clientId } }
+    const secret = await getSecret(appSecretKey(app.id))
+    if (!secret) throw fail('invalid_params', `The login app "${app.label}" has no client secret. Edit it in Mailboxes.`)
+    return { app, oauth: { clientId: app.clientId, clientSecret: secret } }
+  }
+
+  /** A mailbox's login app: its tokens renew only through the app they were issued to. */
+  async function appOf(account: Account): Promise<OAuthApp> {
+    try {
+      return (await oauthApp(account.appId)).oauth
+    } catch (e) {
+      // Only a missing app or secret means "add it again"; a keychain hiccup stays what it is.
+      if ((e as Fail).code !== 'invalid_params') throw e
+      throw fail('not_permitted', `${account.email}: ${(e as Error).message} Remove the mailbox and add it again.`)
     }
-    if (!s.microsoftClientId) throw fail('invalid_params', 'Set up the Microsoft app first (Accounts → Setup).')
-    return { clientId: s.microsoftClientId }
+  }
+
+  /** Writes to the app list one at a time, so two saves never drop each other. */
+  let appsLock: Promise<unknown> = Promise.resolve()
+  function withApps<T>(work: () => Promise<T>): Promise<T> {
+    const run = appsLock.then(work)
+    appsLock = run.catch(() => undefined)
+    return run
   }
 
   async function accounts(): Promise<Account[]> {
@@ -104,11 +163,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function state(): Promise<AccountsState> {
-    const s = await setup()
-    return {
-      accounts: await accounts(),
-      setup: { gmail: !!s.googleClientId && !!(await getSecret(GOOGLE_SECRET_KEY)), outlook: !!s.microsoftClientId }
-    }
+    const list = await apps()
+    const shown: LoginApp[] = []
+    for (const a of list) shown.push({ ...a, hasSecret: a.provider === 'outlook' || !!(await getSecret(appSecretKey(a.id))) })
+    return { accounts: await accounts(), apps: shown }
   }
 
   // ---------- access tokens ----------
@@ -132,9 +190,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       pending = (async () => {
         const saved = await getSecret(tokenKey(account.id))
         if (!saved) throw fail('not_permitted', `${account.email}: sign in again.`)
+        // Outside the try: a missing login app has its own message, not "access ended".
+        const oauth = await appOf(account)
         let fresh: Tokens
         try {
-          fresh = await refreshTokens(account.provider, await app(account.provider), saved)
+          fresh = await refreshTokens(account.provider, oauth, saved)
         } catch (e) {
           if ((e as Fail).code === 'not_permitted') throw fail('not_permitted', `${account.email}: access ended. Remove it and add it again.`)
           throw e
@@ -166,7 +226,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---------- sign-in ----------
 
-  type Pending = { flow: Flow; app: OAuthApp; listener: Listener | null; finishing: Promise<AccountsState> | null }
+  type Pending = { flow: Flow; app: OAuthApp; appId: string; listener: Listener | null; finishing: Promise<AccountsState> | null }
   const flows = new Map<string, Pending>()
 
   async function finish(flowId: string, redirect: string): Promise<AccountsState> {
@@ -208,11 +268,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     if (!who?.email) throw fail('action_failed', 'The sign-in did not say which mailbox it is.')
     const id = `${p.flow.provider}:${who.email.toLowerCase()}`
-    const storedIn = await putSecret(tokenKey(id), tokens.refresh)
+    const email = who.email
+    const name = who.name
+    const refreshToken = tokens.refresh
+    // Under the app lock: app.remove cannot pass between this check and the mailbox being saved.
+    const storedIn = await withApps(async () => {
+      // The login app removed or given another client ID meanwhile: its tokens would not renew.
+      const app = (await apps()).find((a) => a.id === p.appId)
+      if (!app || app.clientId !== p.app.clientId) throw fail('conflict', 'The login app changed during sign-in. Start again.')
+      const kept = await putSecret(tokenKey(id), refreshToken)
+      const account: Account = { id, provider: p.flow.provider, appId: p.appId, email, name, storedIn: kept }
+      const list = (await accounts()).filter((a) => a.id !== id)
+      await orca.storage.set(ACCOUNTS_KEY, [...list, account] as unknown as never)
+      return kept
+    })
     access.set(id, tokens)
-    const account: Account = { id, provider: p.flow.provider, email: who.email, name: who.name, storedIn }
-    const list = (await accounts()).filter((a) => a.id !== id)
-    await orca.storage.set(ACCOUNTS_KEY, [...list, account] as unknown as never)
     orca.panels.post('accounts.changed', { at: Date.now() })
     log(`connected ${id}, token kept in ${storedIn}`)
     // Its inbox comes now, not at the next background turn.
@@ -222,19 +292,63 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('accounts.list', () => state())
 
-  orca.panels.handle('setup.save', async (input: SetupInput) => {
-    const s = await setup()
-    const next: Setup = {
-      googleClientId: input.googleClientId?.trim() || s.googleClientId,
-      microsoftClientId: input.microsoftClientId?.trim() || s.microsoftClientId
-    }
-    await orca.storage.set(SETUP_KEY, next as unknown as never)
-    if (input.googleClientSecret?.trim()) await putSecret(GOOGLE_SECRET_KEY, input.googleClientSecret.trim())
-    return state()
-  })
+  /** A new app id, never one already used (two apps saved in the same millisecond included). */
+  function newAppId(provider: Provider, list: StoredApp[]): string {
+    const prefix = provider === 'gmail' ? 'google' : 'microsoft'
+    let id = ''
+    do id = `${prefix}-${Date.now().toString(36)}${randomBytes(3).toString('hex')}`
+    while (list.some((a) => a.id === id))
+    return id
+  }
 
-  orca.panels.handle('account.start', async ({ provider }) => {
-    const oauthApp = await app(provider)
+  orca.panels.handle('app.save', (input: AppInput) =>
+    withApps(async () => {
+      const list = await apps()
+      const label = (input.label ?? '').trim()
+      const clientId = (input.clientId ?? '').trim()
+      const secret = (input.clientSecret ?? '').trim()
+      if (!label) throw fail('invalid_params', 'Give the login app a name, e.g. "Personal" or "Acme Workspace".')
+      if (input.provider !== 'gmail' && input.provider !== 'outlook') throw fail('invalid_params', 'Pick Google or Microsoft.')
+      const before = input.id ? list.find((a) => a.id === input.id) : undefined
+      if (input.id && !before) throw fail('conflict', 'This login app is gone.')
+      if (before && before.provider !== input.provider) throw fail('invalid_params', 'A login app cannot change from Google to Microsoft. Add a new one.')
+      if (!before && !clientId) throw fail('invalid_params', 'Paste the client ID.')
+      if (!before && input.provider === 'gmail' && !secret) throw fail('invalid_params', 'A Google login app needs its client secret too.')
+      const newId = before && clientId && clientId !== before.clientId
+      if (newId) {
+        // Tokens belong to the client ID that issued them: a new one would break every mailbox.
+        const users = (await accounts()).filter((a) => a.appId === before.id)
+        if (users.length) throw fail('invalid_params', `Remove its mailboxes first to change the client ID: ${users.map((u) => u.email).join(', ')}.`)
+        if (before.provider === 'gmail' && !secret) throw fail('invalid_params', 'A new client ID needs its own client secret too.')
+      }
+      const next: StoredApp = before
+        ? { ...before, label, clientId: clientId || before.clientId }
+        : { id: newAppId(input.provider, list), provider: input.provider, label, clientId }
+      const same = list.find((a) => a.id !== next.id && a.provider === next.provider && a.clientId === next.clientId)
+      if (same) throw fail('invalid_params', `This client ID is already in the login app "${same.label}".`)
+      if (next.provider === 'gmail' && secret) await putSecret(appSecretKey(next.id), secret)
+      // An edit keeps the app in its place.
+      await orca.storage.set(APPS_KEY, (before ? list.map((a) => (a.id === next.id ? next : a)) : [...list, next]) as unknown as never)
+      orca.panels.post('accounts.changed', { at: Date.now() })
+      return state()
+    })
+  )
+
+  orca.panels.handle('app.remove', ({ appId }) =>
+    withApps(async () => {
+      const list = await apps()
+      if (!list.some((a) => a.id === appId)) return state()
+      const users = (await accounts()).filter((a) => a.appId === appId)
+      if (users.length) throw fail('invalid_params', `Remove its mailboxes first: ${users.map((u) => u.email).join(', ')}.`)
+      await orca.storage.set(APPS_KEY, list.filter((a) => a.id !== appId) as unknown as never)
+      await dropSecret(appSecretKey(appId))
+      orca.panels.post('accounts.changed', { at: Date.now() })
+      return state()
+    })
+  )
+
+  orca.panels.handle('account.start', async ({ appId }) => {
+    const { app, oauth } = await oauthApp(appId)
     // One sign-in at a time is enough; an old one stops listening.
     for (const [id, p] of flows) {
       p.listener?.close()
@@ -255,16 +369,18 @@ export default function activate(orca: OrcaWorkerApi): void {
       (params) => state !== '' && params.get('state') === state
     )
     // No local server: any free-looking port; the browser will not reach it and the panel pastes.
-    const flow = makeFlow(provider, oauthApp, listener?.port ?? 53682)
+    const flow = makeFlow(app.provider, oauth, listener?.port ?? 53682)
     flowId = flow.id
     state = flow.state
-    flows.set(flow.id, { flow, app: oauthApp, listener, finishing: null })
+    flows.set(flow.id, { flow, app: oauth, appId: app.id, listener, finishing: null })
     return { flowId: flow.id, url: flow.url }
   })
 
   orca.panels.handle('account.finish', ({ flowId, redirect }) => finish(flowId, redirect))
 
   orca.panels.handle('account.remove', async ({ accountId }) => {
+    // The 0.1 upgrade rewrites the mailbox list once: let it end first.
+    await apps()
     await hydrate()
     await dropSecret(tokenKey(accountId))
     access.delete(accountId)

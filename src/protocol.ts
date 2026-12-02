@@ -3,15 +3,20 @@ export {}
 
 declare module 'orca' {
   interface PluginRequests {
-    /** The connected mailboxes, and whether the OAuth apps are set up. */
+    /** The connected mailboxes and the login apps. */
     'accounts.list': { output: AccountsState }
-    /** Saves the OAuth app ids (from Google Cloud and Microsoft Entra). Empty fields are kept. */
-    'setup.save': { input: SetupInput; output: AccountsState }
     /**
-     * Starts a sign-in: answers the URL to open in the browser. The worker waits on a local port
-     * for the browser to come back; `account.finish` takes the address by hand when it cannot.
+     * Adds a login app (from Google Cloud or Microsoft Entra), or changes one (`id`). On a change,
+     * an empty client ID or secret keeps the old one.
      */
-    'account.start': { input: { provider: Provider }; output: { flowId: string; url: string } }
+    'app.save': { input: AppInput; output: AccountsState }
+    /** Removes a login app that no mailbox uses. */
+    'app.remove': { input: { appId: string }; output: AccountsState }
+    /**
+     * Starts a sign-in with one login app: answers the URL to open in the browser. The worker waits
+     * on a local port for the browser to come back; `account.finish` takes the address by hand.
+     */
+    'account.start': { input: { appId: string }; output: { flowId: string; url: string } }
     /** Finishes a sign-in with the address the browser landed on (`http://127.0.0.1:…/?code=…`). */
     'account.finish': { input: { flowId: string; redirect: string }; output: AccountsState }
     /** Forgets a mailbox: its token and its kept inbox. */
@@ -46,17 +51,30 @@ export type Account = {
   /** provider + ':' + email, e.g. gmail:me@gmail.com. */
   id: string
   provider: Provider
+  /** The login app it signed in with; its tokens renew only through that app. */
+  appId: string
   email: string
   name: string
   storedIn: 'keychain' | 'storage'
 }
 
-export type AccountsState = {
-  accounts: Account[]
-  setup: { gmail: boolean; outlook: boolean }
+/** A login app as the panel sees it: never the secret. */
+export type LoginApp = {
+  id: string
+  provider: Provider
+  /** The name you gave it, e.g. "Personal" or "Acme Workspace". */
+  label: string
+  clientId: string
+  /** Google needs a secret; Microsoft does not. */
+  hasSecret: boolean
 }
 
-export type SetupInput = { googleClientId?: string; googleClientSecret?: string; microsoftClientId?: string }
+export type AccountsState = {
+  accounts: Account[]
+  apps: LoginApp[]
+}
+
+export type AppInput = { id?: string; provider: Provider; label: string; clientId: string; clientSecret?: string }
 
 export type Person = { name: string; email: string }
 
