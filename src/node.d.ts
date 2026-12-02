@@ -76,6 +76,9 @@ declare module 'node:https' {
 declare module 'node:fs' {
   export const constants: { X_OK: number }
   export const promises: { access(path: string, mode: number): Promise<void> }
+  export function mkdtempSync(prefix: string): string
+  export function writeFileSync(path: string, data: string): void
+  export function chmodSync(path: string, mode: number): void
 }
 
 declare module 'node:url' {
@@ -93,4 +96,8 @@ declare module 'node:child_process' {
     on(event: 'close', listener: (code: number | null) => void): void
     kill(): void
   }
+}
+
+declare module 'node:os' {
+  export function tmpdir(): string
 }

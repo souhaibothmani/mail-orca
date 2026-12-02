@@ -53,3 +53,74 @@ test("without alerter: Orca's notification, and the target waits once for a pane
   assert.equal(notifier.takePending(), null, 'once')
   notifier.dispose()
 })
+
+/** A fake alerter: a shell script that answers like the real one would. */
+async function fakeAlerter(name: string, script: string): Promise<string> {
+  const fs = await import('node:fs')
+  const dir = fs.mkdtempSync(`${(await import('node:os')).tmpdir()}/alerter-`)
+  const path = `${dir}/${name}`
+  fs.writeFileSync(path, `#!/bin/sh\n${script}\n`)
+  fs.chmodSync(path, 0o755)
+  return path
+}
+
+function host() {
+  const shown: { title: string; body?: string }[] = []
+  const posts: unknown[] = []
+  const logs: string[] = []
+  return {
+    shown,
+    posts,
+    logs,
+    api: {
+      host: { call: async (_m: 'notifications.show', p: { title: string; body?: string }) => void shown.push(p) },
+      panels: { post: (_e: 'notify.open', p: { target: N.Target }) => void posts.push(p) },
+      log: (m: string) => void logs.push(m)
+    }
+  }
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const note = (group: string, id: string): N.Note => ({ title: 'T', body: 'B', target: { id }, group })
+
+test('alerter answers: a click opens, a bad exit or a quick silence falls back, a slow close does not', async () => {
+  const clicked = host()
+  const n1 = N.createNotifier(clicked.api, 'x', null, { alerter: await fakeAlerter('click', `echo '{"activationType":"contentsClicked"}'`) })
+  await n1.show(note('g', '1'))
+  await wait(300)
+  assert.deepEqual(clicked.posts, [{ target: { id: '1' } }])
+  assert.deepEqual(clicked.shown, [])
+
+  const broken = host()
+  const n2 = N.createNotifier(broken.api, 'x', null, { alerter: await fakeAlerter('bad', 'echo "Error: Unknown option" >&2; exit 64') })
+  await n2.show(note('g', '2'))
+  await wait(300)
+  assert.equal(broken.shown.length, 1, 'an alerter that fails shows Orca’s notification instead')
+
+  const quiet = host()
+  const n3 = N.createNotifier(quiet.api, 'x', null, { alerter: await fakeAlerter('quiet', 'exit 0') })
+  await n3.show(note('g', '3'))
+  await wait(300)
+  assert.equal(quiet.shown.length, 1, 'gone at once with nothing said: nothing was shown')
+
+  const closed = host()
+  const n4 = N.createNotifier(closed.api, 'x', null, { alerter: await fakeAlerter('closed', `sleep 2; echo '{"activationType":"closed"}'`) })
+  await n4.show(note('g', '4'))
+  await wait(2400)
+  assert.deepEqual([closed.shown, closed.posts], [[], []], 'closed by the person: nothing else')
+})
+
+test('alerter: a newer note of the group and dispose end the waiting one without a fallback', async () => {
+  // Like alerter 26: SIGTERM ends it with exit 1 and no output.
+  const slow = await fakeAlerter('slow', `trap 'exit 1' TERM; sleep 30 & wait`)
+  const h = host()
+  const n = N.createNotifier(h.api, 'x', null, { alerter: slow })
+  await n.show(note('chat-1', 'a'))
+  await wait(200)
+  await n.show(note('chat-1', 'b'))
+  await wait(400)
+  assert.deepEqual(h.shown, [], 'the replaced one is not shown again by Orca')
+  n.dispose()
+  await wait(400)
+  assert.deepEqual(h.shown, [], 'dispose does not replay waiting notifications')
+})
