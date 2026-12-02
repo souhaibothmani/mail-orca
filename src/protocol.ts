@@ -40,6 +40,10 @@ declare module 'orca' {
      * already seen, at once; `remote: true` also asks the mailbox's own search (slower).
      */
     'people.suggest': { input: { accountId: string; query: string; remote: boolean; exclude: string[] }; output: { people: Person[] } }
+    /** Notifications of new mail for one mailbox: on or off (off by default). */
+    'account.notify': { input: { accountId: string; on: boolean }; output: AccountsState }
+    /** The mail a notification pointed at, when it was shown without a click target. Once. */
+    'notify.pending': { output: { target: NotifyTarget | null } }
     /** The colour of a mailbox's dot; null goes back to the automatic one. */
     'account.color': { input: { accountId: string; color: string | null }; output: AccountsState }
     /**
@@ -56,6 +60,8 @@ declare module 'orca' {
     'inbox.reloaded': { loadedAt: number }
     /** A message left the inbox (archived) or changed (read state) here or in another panel. */
     'mail.changed': { accountId: string; id: string; archived?: boolean; unread?: boolean }
+    /** A notification was clicked: open what it points at. */
+    'notify.open': { target: NotifyTarget }
     /** A sign-in that the worker finished by itself, or that failed. */
     'account.flow': { flowId: string; ok: boolean; error?: string }
   }
@@ -77,7 +83,12 @@ export type Account = {
   color?: string
   /** Apple Mail only: the account's name in Mail. */
   mailAccount?: string
+  /** New mail of this mailbox shows a notification. */
+  notify?: boolean
 }
+
+/** Where a notification leads: a mail, or a mailbox's inbox (several new mails). */
+export type NotifyTarget = { accountId: string; id?: string }
 
 /** An account of Apple Mail, to add as a mailbox. */
 export type AppleMailAccount = { name: string; emails: string[]; enabled: boolean }

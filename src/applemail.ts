@@ -44,6 +44,9 @@ function run(argv) {
 }`
 
 export const SCRIPTS = {
+  /** Whether Mail is open; asking does not start it (a timer must not reopen a Mail you quit). */
+  running: `function run() { return JSON.stringify(Application('Mail').running()) }`,
+
   /** Mail's accounts: name and addresses, to pick one in the panel. */
   accounts: wrap(`
   return JSON.stringify(Mail.accounts().map((a) => ({ name: a.name(), emails: a.emailAddresses(), enabled: a.enabled() })))`),
@@ -171,6 +174,14 @@ export function osascriptRunner(log: (m: string) => void): Runner {
     })
     queue = run.catch(() => undefined)
     return run
+  }
+}
+
+export async function mailRunning(runner: Runner): Promise<boolean> {
+  try {
+    return (await runner(SCRIPTS.running, {})) === true
+  } catch {
+    return false
   }
 }
 

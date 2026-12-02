@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mail-orca",
   "name": "Mail",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Gmail, Outlook and Apple Mail in the Orca sidebar: all inboxes in one list or one at a time; read, archive, reply, draft.",
   "engines": {
     "orca": ">=1.4.274"
@@ -22,6 +22,13 @@
         },
         "entry": "panel/index.html"
       }
+    ],
+    "statusBarItems": [
+      {
+        "id": "unread",
+        "text": "",
+        "tooltip": "Unread mail in the mailboxes with the bell on"
+      }
     ]
   },
   "capabilities": [
@@ -30,6 +37,9 @@
     },
     {
       "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
     }
   ]
 }

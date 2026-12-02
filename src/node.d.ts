@@ -72,3 +72,33 @@ type NodeGet = (
 declare module 'node:https' {
   export const get: NodeGet
 }
+
+declare module 'node:fs' {
+  export const constants: { X_OK: number }
+  export const promises: { access(path: string, mode: number): Promise<void> }
+  export function mkdtempSync(prefix: string): string
+  export function writeFileSync(path: string, data: string): void
+  export function chmodSync(path: string, mode: number): void
+  export function rmSync(path: string, options: { recursive: boolean; force: boolean }): void
+}
+
+declare module 'node:url' {
+  export function fileURLToPath(url: URL | string): string
+}
+
+declare module 'node:child_process' {
+  export function spawn(
+    file: string,
+    args: string[],
+    options: { stdio: ['ignore', 'pipe', 'ignore'] }
+  ): {
+    stdout: { on(event: 'data', listener: (chunk: Uint8Array) => void): void } | null
+    on(event: 'error', listener: (error: Error) => void): void
+    on(event: 'close', listener: (code: number | null) => void): void
+    kill(): void
+  }
+}
+
+declare module 'node:os' {
+  export function tmpdir(): string
+}

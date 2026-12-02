@@ -1063,3 +1063,45 @@ h2.sec .num,
   color: var(--muted);
   font-size: 12px;
 }
+
+/* ---------- notifications ---------- */
+
+.icon-btn.bell {
+  color: var(--muted);
+}
+
+.icon-btn.bell.on {
+  color: var(--primary);
+}
+
+.menu .icon-btn.bell {
+  width: 26px;
+  height: 26px;
+  flex: none;
+}
+
+.menu .row-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.menu .row-item:hover,
+.menu .row-item:focus-visible {
+  background: var(--hover);
+  outline: none;
+}
+
+.menu .row-item.on .label {
+  font-weight: 600;
+}
+
+.menu .icon-btn.bell {
+  padding: 0;
+  min-height: 0;
+}

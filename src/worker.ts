@@ -7,9 +7,11 @@ import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refres
 import type { Flow, Listener, OAuthApp, OAuthProvider, Tokens } from './oauth'
 import { formatPerson, replyRecipients, replySubject, splitRecipients } from './mime'
 import { MAX_IMAGE_BYTES, fetchImage, toDataUrl } from './images'
+import { createNotifier } from './notify'
+import type { NotifierOptions } from './notify'
 import { remember, score, suggest } from './people'
 import type { Index } from './people'
-import { appleMail, listMailAccounts, osascriptRunner } from './applemail'
+import { appleMail, listMailAccounts, mailRunning, osascriptRunner } from './applemail'
 import type { Runner } from './applemail'
 import { call, cidOf, gmail, outlook } from './providers'
 import type { MailApi } from './providers'
@@ -33,6 +35,11 @@ const OLD_SETUP_KEY = 'setup'
 const OLD_GOOGLE_SECRET_KEY = 'google.secret'
 const INBOX_KEY = 'inbox'
 const PEOPLE_KEY = 'people'
+const NOTIFY_KEY = 'notify'
+/** A kept copy older than this is not compared for news (see announce). */
+const STALE_BASELINE_MS = 15 * 60_000
+/** The worker reloads by itself this often (it keeps running: the plugin has a status bar item). */
+const TICK_MS = 60_000
 const COLORS_KEY = 'colors'
 const tokenKey = (accountId: string) => `token.${accountId}`
 
@@ -66,6 +73,22 @@ async function useKeychain(orca: OrcaWorkerApi): Promise<boolean> {
   }
 }
 
+let stopNotifier: (() => void) | null = null
+let stopTick: (() => void) | null = null
+/** Orca awaits it before the worker stops: the clock and waiting native notifications end with it. */
+export function deactivate(): void {
+  stopNotifier?.()
+  stopNotifier = null
+  stopTick?.()
+  stopTick = null
+}
+
+/** Tests keep notifications off alerter, also on a Mac that has it. */
+let testNotify: NotifierOptions | null = null
+export function useNotifyOptions(options: NotifierOptions | null): void {
+  testNotify = options
+}
+
 /** Tests swap the osascript runner for a fake Apple Mail. */
 let testRunner: Runner | null = null
 export function useAppleMailRunner(runner: Runner | null): void {
@@ -75,6 +98,13 @@ export function useAppleMailRunner(runner: Runner | null): void {
 export default function activate(orca: OrcaWorkerApi): void {
   const log = (m: string) => orca.log(m)
   const runner: Runner = testRunner ?? osascriptRunner(log)
+  const notifier = createNotifier(
+    orca as unknown as Parameters<typeof createNotifier>[0],
+    'mail-orca',
+    new URL('../assets/notify.png', import.meta.url),
+    testNotify ?? {}
+  )
+  stopNotifier = () => notifier.dispose()
 
   // ---------- secrets, setup, accounts ----------
 
@@ -184,7 +214,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     const shown: LoginApp[] = []
     for (const a of list) shown.push({ ...a, hasSecret: a.provider === 'outlook' || !!(await getSecret(appSecretKey(a.id))) })
     const colors = await colorMap()
-    return { accounts: (await accounts()).map((a) => (colors[a.id] ? { ...a, color: colors[a.id] } : a)), apps: shown }
+    const notify = await notifyMap()
+    return {
+      accounts: (await accounts()).map((a) => ({ ...a, ...(colors[a.id] ? { color: colors[a.id] } : {}), ...(notify[a.id] ? { notify: true } : {}) })),
+      apps: shown
+    }
+  }
+
+  /** The mailboxes whose new mail shows a notification (none at first). */
+  async function notifyMap(): Promise<Record<string, boolean>> {
+    const v = await orca.storage.get(NOTIFY_KEY)
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as unknown as Record<string, boolean>) : {}
   }
 
   /** Chosen dot colours, by mailbox; kept apart from the mailbox so a new sign-in keeps it. */
@@ -462,6 +502,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       delete colors[accountId]
       await orca.storage.set(COLORS_KEY, colors as unknown as never)
     }
+    const notify = await notifyMap()
+    if (notify[accountId]) {
+      delete notify[accountId]
+      await orca.storage.set(NOTIFY_KEY, notify as unknown as never)
+    }
     if (inbox) {
       inbox = { ...inbox, boxes: inbox.boxes.filter((b) => b.accountId !== accountId) }
       void persist()
@@ -500,6 +545,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   const key = (accountId: string, id: string) => `${accountId}\n${id}`
 
   let loading: Promise<InboxData> | null = null
+  let loadingFull = false
+  /** When every mailbox was last reloaded (a partial reload of the clock does not count). */
+  let fullAt = 0
   let nextBackground = 0
   let failures = 0
 
@@ -548,8 +596,14 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** Every mailbox's first page, in parallel. A mailbox that fails keeps its old rows. */
-  function refreshInbox(): Promise<InboxData> {
-    if (loading) return loading
+  /**
+   * `only`: the worker's own clock reloads just the mailboxes with the bell on; the others keep
+   * their rows. A full reload (the panel's) waits for a partial one on its way, then runs.
+   */
+  function refreshInbox(only?: Set<string>): Promise<InboxData> {
+    if (loading && (only || loadingFull)) return loading
+    if (loading) return loading.catch(() => undefined).then(() => refreshInbox())
+    loadingFull = !only
     const changes: Changes = { archived: new Set(), read: new Map(), removed: new Set() }
     during = changes
     // Read in `finally` only, after the first await: by then it holds this very reload.
@@ -558,10 +612,24 @@ export default function activate(orca: OrcaWorkerApi): void {
       try {
         await hydrate()
         const list = await accounts()
-        const boxes = await Promise.all(list.map((a) => loadBox(a, inbox?.boxes.find((b) => b.accountId === a.id))))
+        const before = inbox
+        const boxes = (
+          await Promise.all(
+            list.map((a) => {
+              const kept = inbox?.boxes.find((b) => b.accountId === a.id)
+              if (only && !only.has(a.id)) return kept ?? null
+              return loadBox(a, kept)
+            })
+          )
+        ).filter((b): b is InboxBox => b !== null)
         inbox = applyChanges({ boxes, loadedAt: Date.now() }, changes)
-        failures = 0
-        nextBackground = Date.now() + BACKGROUND_MS
+        announce(before, inbox, list).catch((e: Error) => log(`notifications: ${e.message}`))
+        void badge()
+        if (!only) {
+          fullAt = inbox.loadedAt
+          failures = 0
+          nextBackground = Date.now() + BACKGROUND_MS
+        }
         void persist()
         orca.panels.post('inbox.reloaded', { loadedAt: inbox.loadedAt })
         return inbox
@@ -573,6 +641,112 @@ export default function activate(orca: OrcaWorkerApi): void {
     loading = mine
     return loading
   }
+
+  /**
+   * New mail since the last reload, for the mailboxes with notifications on: unread, not seen in
+   * the last copy, and not older than its newest row (older pages are not news). A mailbox seen
+   * for the first time only sets the baseline. More than 3 at once become one summary.
+   */
+  async function announce(before: InboxData | null, after: InboxData, list: Account[]): Promise<void> {
+    // A copy from long ago (Orca was closed, the Mac slept) is a baseline, not news to replay.
+    if (!before || after.loadedAt - before.loadedAt > STALE_BASELINE_MS) return
+    const on = await notifyMap()
+    for (const box of after.boxes) {
+      if (!on[box.accountId] || box.error) continue
+      // A failed reload keeps the old rows, so an old box with an error is still a good baseline.
+      const old = before.boxes.find((b) => b.accountId === box.accountId)
+      if (!old) continue
+      const seen = new Set(old.mails.map((m) => m.id))
+      const newest = Math.max(0, ...old.mails.map((m) => m.date))
+      const fresh = box.mails.filter((m) => m.unread && !seen.has(m.id) && m.date >= newest).sort((a, b) => a.date - b.date)
+      if (!fresh.length) continue
+      const account = list.find((a) => a.id === box.accountId)
+      const where = account?.email ?? ''
+      if (fresh.length > 3) {
+        await notifier.show({
+          title: `${fresh.length} new mails`,
+          subtitle: where,
+          body: fresh
+            .slice(-3)
+            .reverse()
+            .map((m) => `${m.from.name || m.from.email}: ${m.subject || '(no subject)'}`)
+            .join(' · '),
+          target: { accountId: box.accountId },
+          group: box.accountId
+        })
+        continue
+      }
+      for (const m of fresh)
+        await notifier.show({
+          title: m.from.name || m.from.email || 'New mail',
+          subtitle: m.subject || '(no subject)',
+          body: m.snippet || where,
+          target: { accountId: box.accountId, id: m.id },
+          group: `${box.accountId}:${m.id}`
+        })
+    }
+  }
+
+  /**
+   * The status bar item: unread mail of the mailboxes with the bell on, hidden at none. Declaring
+   * it also keeps this worker running while the plugin is enabled, so new mail is found without
+   * a panel open.
+   */
+  /** null until the first update, so a start with nothing unread still hides the item. */
+  let shownBadge: string | null = null
+  async function badge(): Promise<void> {
+    const on = await notifyMap()
+    const boxes = (inbox?.boxes ?? []).filter((b) => on[b.accountId])
+    const n = boxes.reduce((sum, b) => sum + (b.unread ?? b.mails.filter((m) => m.unread).length), 0)
+    const text = n > 0 ? `✉ ${n > 999 ? '999+' : n}` : ''
+    if (text === shownBadge) return
+    shownBadge = text
+    await orca.host
+      .call('statusBar.update', text ? { id: 'unread', text, visible: true, tooltip: `${n} unread in the mailboxes with the bell on` } : { id: 'unread', visible: false })
+      .catch((e: Error) => log(`status bar: ${e.message}`))
+  }
+
+  // The worker's own clock: a reload behind the kept copy every minute (same limits as a panel's).
+  // Only the mailboxes with the bell on, and Apple Mail only while Mail is open: with no bell on,
+  // the clock calls nothing at all.
+  const tick = setInterval(() => {
+    void (async () => {
+      // A full reload (a visible panel's) just happened: it already covered these mailboxes.
+      if (Date.now() - fullAt < BACKGROUND_MS) return
+      const on = await notifyMap()
+      const ids = new Set<string>()
+      let mail: boolean | null = null
+      for (const a of await accounts()) {
+        if (!on[a.id]) continue
+        if (a.provider === 'applemail') {
+          // Asked once per tick, for every Apple Mail mailbox.
+          mail ??= await mailRunning(runner)
+          if (!mail) continue
+        }
+        ids.add(a.id)
+      }
+      if (!ids.size || loading) return
+      await hydrate()
+      await refreshInbox(ids)
+    })().catch((e: Error) => log(`tick: ${e.message}`))
+  }, TICK_MS)
+  // Orca's worker lives on anyway; the clock alone must not hold a process (tests) open.
+  ;(tick as unknown as { unref?: () => void }).unref?.()
+  stopTick = () => clearInterval(tick)
+  void hydrate().then(() => badge()).catch(() => undefined)
+
+  orca.panels.handle('account.notify', async ({ accountId, on }) => {
+    await accountOf(accountId)
+    const map = await notifyMap()
+    if (on) map[accountId] = true
+    else delete map[accountId]
+    await orca.storage.set(NOTIFY_KEY, map as unknown as never)
+    orca.panels.post('accounts.changed', { at: Date.now() })
+    void badge()
+    return state()
+  })
+
+  orca.panels.handle('notify.pending', () => ({ target: notifier.takePending() as { accountId: string; id?: string } | null }))
 
   /** A reload behind the kept copy: one at a time for every panel, slower after failures. */
   function background(): void {
@@ -617,6 +791,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       void persist()
     }
     orca.panels.post('mail.changed', { accountId, id, ...change })
+    void badge()
   }
 
   orca.panels.handle('inbox.load', async ({ fresh }) => {
@@ -625,7 +800,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     // A mailbox added or removed since the copy was made: reload now.
     const ids = (await accounts()).map((a) => a.id).sort().join(',')
     if (ids !== inbox.boxes.map((b) => b.accountId).sort().join(',')) return refreshInbox()
-    if (Date.now() - inbox.loadedAt >= CACHE_MS) background()
+    // The clock reloads only some mailboxes: the panel's copy is as old as the last full reload.
+    if (Date.now() - (fullAt || inbox.loadedAt) >= CACHE_MS) background()
     return inbox
   })
 

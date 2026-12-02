@@ -54,6 +54,8 @@ const answers = {
   'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
   'app.save': (p) => { window.__appSaved = p; return state },
   'app.remove': () => state,
+  'account.notify': (r) => { const a = state.accounts.find((x) => x.id === r.accountId); if (r.on) a.notify = true; else delete a.notify; return state },
+  'notify.pending': () => ({ target: null }),
   // A 2x2 blue PNG for every image, after a short wait as a real download would take.
   'mail.image': async () => { await new Promise((r) => setTimeout(r, 50)); return { data: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNkYPjPwMDAxMAAAA0eAQOaQ5ToAAAAAElFTkSuQmCC' } },
   'applemail.accounts': () => ({ accounts: [{ name: 'Outlook', emails: ['sam.rivers@example.net'], enabled: true }, { name: 'iCloud', emails: ['sam@example.icloud.test'], enabled: false }] }),

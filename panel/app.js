@@ -41,7 +41,10 @@ const ICONS = {
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
   clip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
-  check: '<path d="M20 6 9 17l-5-5"/>'
+  check: '<path d="M20 6 9 17l-5-5"/>',
+  bell: '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
+  bellOff:
+    '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/>'
 }
 
 function icon(name, cls) {
@@ -506,6 +509,28 @@ function dot(accountId) {
   return h('span', { class: 'dot', style: `background:${colorFor(accountId)}` })
 }
 
+/** New-mail notifications of one mailbox: a bell, on or off (off until you turn it on). */
+function bellButton(a) {
+  if (!a) return null
+  const on = !!a.notify
+  return h(
+    'button',
+    {
+      class: `icon-btn bell${on ? ' on' : ''}`,
+      title: on ? 'Notifications on: click to mute' : 'Notifications off: click to turn on',
+      'aria-label': `${on ? 'Mute' : 'Notify'} new mail of ${a.email}`,
+      'aria-pressed': String(on),
+      onclick: async (e) => {
+        e.stopPropagation()
+        const answer = await run(() => request('account.notify', { accountId: a.id, on: !on }))
+        if (answer) S.state = answer
+        render()
+      }
+    },
+    icon(on ? 'bell' : 'bellOff')
+  )
+}
+
 /** The dot on the Mailboxes screen: a click opens the colour palette. */
 function colorButton(a) {
   const open = S.colorMenu === a.id
@@ -584,11 +609,23 @@ function switcher() {
   if (S.menu !== 'switch') return h('div', { class: 'anchor grow' }, button)
   const item = (view, label, sub) =>
     h(
-      'button',
-      { class: view === S.view ? 'on' : '', onclick: () => setView(view) },
+      'div',
+      {
+        class: `row-item${view === S.view ? ' on' : ''}`,
+        role: 'menuitem',
+        tabindex: '0',
+        onclick: () => setView(view),
+        onkeydown: (e) => {
+          if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
+            e.preventDefault()
+            setView(view)
+          }
+        }
+      },
       view === ALL ? h('span', { class: 'dot all' }) : dot(view),
       h('span', { class: 'text' }, h('span', { class: 'label' }, label), sub ? h('span', { class: 'sub' }, sub) : null),
-      unreadOf(S.data, view) ? h('span', { class: 'badge' }, String(unreadOf(S.data, view))) : null
+      unreadOf(S.data, view) ? h('span', { class: 'badge' }, String(unreadOf(S.data, view))) : null,
+      view === ALL ? null : bellButton(accountOf(view))
     )
   return h(
     'div',
@@ -1160,6 +1197,7 @@ function accountsScreen() {
               [...new Set([providerName(a.provider), appOfAccount(a)?.label ?? a.mailAccount, a.name])].filter(Boolean).join(' · ')
             )
           ),
+          bellButton(a),
           h('button', { class: 'btn ghost', onclick: () => ((S.removeArmed = a.id), render()) }, 'Remove')
         )
   )
@@ -1288,9 +1326,59 @@ orca.plugin.on('accounts.changed', () => {
   void loadState().then(() => load(false, true))
 })
 orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
+  // A hidden panel waits: it asks again when it is shown (poll on visibilitychange). Asking now
+  // would make the worker reload every mailbox behind the clock's partial reloads.
+  if (document.visibilityState !== 'visible') return
   if (S.data?.loadedAt !== loadedAt) void load(false, true)
 })
 orca.plugin.on('mail.changed', (change) => applyChange(change))
+/**
+ * A notification was clicked (or shown while the panel was away): open its mail, or the inbox of
+ * its mailbox when it stood for several new mails.
+ */
+function openTarget(target) {
+  if (!target || !accountOf(target.accountId)) return
+  // Writing a mail: stay; say what came instead of leaving the text behind.
+  if (S.screen === 'compose' && S.compose && (S.compose.body.trim() || S.compose.subject.trim() || S.compose.to.trim())) {
+    notify('New mail: open it from the inbox when you are done')
+    return
+  }
+  if (!target.id) {
+    setView(target.accountId)
+    go('inbox')
+    return
+  }
+  const row = (S.data?.boxes ?? []).flatMap((b) => b.mails).find((m) => m.accountId === target.accountId && m.id === target.id)
+  void openMail(
+    row ?? {
+      accountId: target.accountId,
+      id: target.id,
+      threadId: target.id,
+      from: { name: '', email: '' },
+      subject: '',
+      snippet: '',
+      date: 0,
+      unread: false,
+      attachments: false
+    }
+  )
+}
+
+orca.plugin.on('notify.open', ({ target }) => {
+  openTarget(target)
+  // Taken here: the same mail must not open again when the panel is next shown.
+  request('notify.pending').catch(() => undefined)
+})
+
+/** Back in the panel: a notification shown without a click target may still be waiting. */
+function takePending() {
+  if (document.visibilityState !== 'visible' || !accounts().length) return
+  request('notify.pending')
+    .then((a) => openTarget(a.target))
+    .catch(() => undefined)
+}
+document.addEventListener('visibilitychange', takePending)
+
 orca.plugin.on('account.flow', ({ flowId, ok, error }) => {
   if (!S.flow || S.flow.flowId !== flowId) return
   if (ok) {
@@ -1308,7 +1396,16 @@ orca.plugin.on('account.flow', ({ flowId, ok, error }) => {
  */
 function poll() {
   if (document.visibilityState !== 'visible' || !accounts().length || busy()) return
-  request('inbox.load', {}).catch(() => undefined)
+  // The answer is the worker's copy: take it when it is newer (the clock may have reloaded some
+  // mailboxes while this panel was hidden and did not listen).
+  request('inbox.load', {})
+    .then((answer) => {
+      if (answer && answer.loadedAt !== S.data?.loadedAt && !busy()) {
+        S.data = answer
+        render()
+      }
+    })
+    .catch(() => undefined)
 }
 setInterval(poll, 60_000)
 document.addEventListener('visibilitychange', poll)
@@ -1316,4 +1413,5 @@ document.addEventListener('visibilitychange', poll)
 render()
 void loadState().then(() => {
   if (accounts().length) void load()
+  takePending()
 })
