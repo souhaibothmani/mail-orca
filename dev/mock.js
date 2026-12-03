@@ -40,7 +40,19 @@ const data = {
 const full = (row) => ({ ...row, to: [{ name: 'Sam Rivers', email: row.accountId.split(':')[1] }], cc: [], replyTo: [],
   html: row.id === 'g1' ? '<div style="font-family:Arial"><p>Hi Sam,</p><p>attached the draft numbers for the <b>Q1 plan</b>. Can you check the second tab before Thursday?</p><p><a href="https://example.com/sheet">Open the sheet</a></p><img src="https://cdn.test/logo.png" width="120" height="40" alt="Acme"> <img src="cid:sig@acme" width="40" height="40"><script>alert(1)</script><p onclick="x()">Thanks,<br>Nora</p></div>' : null,
   text: row.id === 'g1' ? null : `${row.snippet}\n\nMore at https://example.com/info\n\n— ${row.from.name}`,
-  messageId: null, references: null, files: row.attachments ? [{ name: 'q1-plan.xlsx', size: 48211 }] : [] })
+  messageId: null, references: null, files: row.attachments ? [{ name: 'q1-plan.xlsx', size: 48211 }, { name: 'whiteboard.png', size: 640 }] : [] })
+// A small picture made here (stripes), for the attached whiteboard.png.
+const PIC = (() => {
+  const c = document.createElement('canvas')
+  c.width = 160
+  c.height = 100
+  const g = c.getContext('2d')
+  g.fillStyle = '#4772fa'
+  g.fillRect(0, 0, 160, 100)
+  g.fillStyle = '#f5c542'
+  g.fillRect(20, 20, 70, 50)
+  return c.toDataURL('image/png').split(',')[1]
+})()
 const handlers = {}
 window.__sent = []
 const answers = {
@@ -57,6 +69,9 @@ const answers = {
   'account.notify': (r) => { const a = state.accounts.find((x) => x.id === r.accountId); if (r.on) a.notify = true; else delete a.notify; return state },
   'notify.pending': () => ({ target: null }),
   // A 2x2 blue PNG for every image, after a short wait as a real download would take.
+  // Attachments: the spreadsheet as bytes, the picture as a PNG; each in one piece.
+  'mail.file': ({ index }) => ((window.__fileAsks = (window.__fileAsks || 0) + 1), index === 1 ? { name: 'whiteboard.png', type: 'image/png', image: 'image/png', size: 640, pieces: 1 } : { name: 'q1-plan.xlsx', type: 'application/vnd.ms-excel', image: null, size: 5, pieces: 1 }),
+  'mail.filePiece': ({ index }) => ({ data: index === 1 ? PIC : btoa('a,b,c') }),
   'mail.image': async () => { await new Promise((r) => setTimeout(r, 50)); return { data: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGNkYPjPwMDAxMAAAA0eAQOaQ5ToAAAAAElFTkSuQmCC' } },
   'applemail.accounts': () => ({ accounts: [{ name: 'Outlook', emails: ['sam.rivers@example.net'], enabled: true }, { name: 'iCloud', emails: ['sam@example.icloud.test'], enabled: false }] }),
   'applemail.add': (r) => { state.accounts.push({ id: 'applemail:' + r.email, provider: 'applemail', appId: '', email: r.email, name: '', mailAccount: r.name, storedIn: 'storage' }); return state },
@@ -75,5 +90,6 @@ window.orca = {
     request: async (name, input) => { await new Promise((r) => setTimeout(r, 20)); return answers[name](input) },
     on: (e, fn) => { (handlers[e] ||= []).push(fn); return { dispose() {} } }
   },
-  shell: { openExternal: async (url) => { window.__opened = url; return { opened: true } } }
+  shell: { openExternal: async (url) => { window.__opened = url; return { opened: true } } },
+  files: { saveAs: async (o) => { window.__saved = { name: o.suggestedName, size: o.data.byteLength }; return { saved: true } } }
 }

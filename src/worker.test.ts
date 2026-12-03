@@ -164,6 +164,8 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
             body: { contentType: 'html', content: '<p>Hi</p>' }
           })
         if (!one[3] && method === 'PATCH') return json(Object.assign(m, body))
+        if (one[3] === 'attachments' && url.includes('/attachments/att-0'))
+          return json({ name: 'a.pdf', contentType: 'application/pdf', contentBytes: 'JVBERi0x' }) // %PDF-1
         if (one[3] === 'attachments' && url.includes('/attachments/att-1'))
           return json({ contentId: '<logo@o>', contentType: 'image/png', contentBytes: 'iVBORw0KGgo=' })
         if (one[3] === 'attachments')
@@ -838,6 +840,19 @@ test('Apple Mail: pick an account, read the inbox, open, archive, reply, and exp
   }
 })
 
+test('attachments: a file comes in pieces; a picture is told by its bytes; a wrong index is missing', async () => {
+  const { worker } = await ready()
+  const g = { accountId: 'gmail:me@gmail.com', id: 'g1' }
+  const jpg = await worker.request('mail.file', { ...g, index: 0 })
+  assert.deepEqual(jpg, { name: 'logo.jpg', type: 'image/jpeg', image: 'image/jpeg', size: 4, pieces: 1 })
+  assert.equal((await worker.request('mail.filePiece', { ...g, index: 0, piece: 0 })).data, '/9j/4A')
+  assert.equal((await worker.request('mail.filePiece', { ...g, index: 0, piece: 1 })).data, null)
+  assert.deepEqual(await worker.request('mail.file', { ...g, index: 5 }), { missing: true })
+  const pdf = await worker.request('mail.file', { accountId: 'outlook:me@outlook.com', id: 'o1', index: 0 })
+  assert.deepEqual(pdf, { name: 'a.pdf', type: 'application/pdf', image: null, size: 6, pieces: 1 })
+  await assert.rejects(worker.request('mail.file', { ...g, index: -1 }))
+})
+
 test('images of a mail: a web image downloaded once, and cid: images from Gmail and Outlook', async () => {
   const { api, worker } = await ready()
   const { useTransport } = await import('./images')
@@ -845,7 +860,7 @@ test('images of a mail: a web image downloaded once, and cid: images from Gmail 
   let busy = true
   useTransport(async (url) => {
     asked.push(url.href)
-    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const png = url.href.includes('banner') ? Object.assign(new Uint8Array(1_500_000), { 0: 0x89, 1: 0x50, 2: 0x4e, 3: 0x47 }) : new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
     const status = url.href.includes('busy') && busy ? 503 : 200
     return { status, location: null, length: png.length, drop: () => undefined, read: async () => png }
   })
@@ -867,6 +882,16 @@ test('images of a mail: a web image downloaded once, and cid: images from Gmail 
       (await worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'https://img.test/busy.png' })).data ?? '',
       /^data:image\/png/
     )
+    // A banner bigger than one answer comes in pieces that join into the whole image.
+    const ref = { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'https://img.test/banner.png' }
+    const big = await worker.request('mail.image', ref)
+    assert.equal(big.data, null)
+    assert.ok((big.pieces ?? 0) >= 3)
+    let joined = ''
+    for (let index = 0; index < (big.pieces ?? 0); index++) joined += (await worker.request('mail.imagePiece', { ...ref, index })).piece ?? ''
+    assert.match(joined, /^data:image\/png;base64,/)
+    assert.equal(Buffer.from(joined.split(',')[1], 'base64').length, 1_500_000)
+    assert.equal((await worker.request('mail.imagePiece', { ...ref, index: 99 })).piece, null)
     const local = await worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'http://192.168.1.1/x.png' })
     assert.equal(local.data, null)
     const gcid = await worker.request('mail.image', { accountId: 'gmail:me@gmail.com', id: 'g1', src: 'cid:logo@boi' })

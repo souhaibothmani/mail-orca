@@ -50,7 +50,15 @@ declare module 'orca' {
      * One image of an open mail, as a data: URL the panel can show (its frame has no network):
      * an http(s) address the worker downloads, or a cid: image inside the mail. null = not shown.
      */
-    'mail.image': { input: MailRef & { src: string }; output: { data: string | null } }
+    'mail.image': { input: MailRef & { src: string }; output: { data: string | null; pieces?: number; later?: boolean } }
+    'link.orca': { input: { url: string }; output: { ok: true } }
+    'mail.imagePiece': { input: MailRef & { src: string; index: number }; output: { piece: string | null } }
+    /** An attached file (the `index`-th of `MailFull.files`): ready with its pieces, still on its way, or gone. */
+    'mail.file': {
+      input: MailRef & { index: number }
+      output: { wait: true } | { missing: true } | { name: string; type: string; image: string | null; size: number; pieces: number }
+    }
+    'mail.filePiece': { input: MailRef & { index: number; piece: number }; output: { data: string | null } }
     /** Sends now, or saves in the mailbox's real Drafts folder (`draft: true`). */
     /** `pending`: still on its way after 20 s; `mail.sent` or `mail.failed` (with the mail) follows. */
     'mail.send': { input: Outgoing; output: { ok: true; pending?: boolean; sendId?: string } }

@@ -9,10 +9,13 @@ Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailb
 2. **Mail**: sender, To, Cc, date, the mailbox it is in, then the mail. **Reply**, **Reply all**,
    mark as unread, archive. Opening a mail marks it read, here and in Gmail or Outlook. Links open in
    your browser. Images always show: the worker downloads web images and reads the ones
-   inside the mail (`cid:`). Only real PNG, JPEG, GIF, WebP or BMP up to 700 KB, at most 80 per
-   mail, and never from this machine or the local network: every address a name resolves to is
-   checked when the connection is made. Loading web images tells the sender that the mail was
-   opened, as in most mail apps. Attachments are listed by name and size (download them in Gmail or Outlook).
+   inside the mail (`cid:`). Only real PNG, JPEG, GIF, WebP, BMP or AVIF up to 8 MB (a big
+   banner comes in pieces), at most 80 per mail, and never from this machine or the local network:
+   every address a name resolves to is checked when the connection is made. Loading web images
+   tells the sender that the mail was opened, as in most mail apps. **Attachments**: pictures show
+   as small squares (a click opens them big, the corner button saves them); any other file is a
+   card that saves it with Orca's save dialog. Files up to 15 MB; a long download may ask for a
+   second click on Save.
 3. **Compose**: From (for a new mail), To, Cc, Subject, the text. From the 4th letter in To or Cc,
    a list suggests people: at once from everyone seen in your inboxes, on mails you opened, and
    people you wrote to; a moment later also from the mailbox's own search (Gmail search, Outlook
@@ -43,6 +46,8 @@ notifications from alerter), the notification is a native one with the Mail icon
 brings Orca to the front with that mail open (several new mails: that mailbox's inbox). Without
 alerter, Orca shows its own notification (text only), and the panel opens the mail if you come
 back to it within a minute. Nothing in Orca is changed; updates work as before.
+
+**Links** ask where to open: **Open in Orca** (Orca's own browser, through Orca's `orca` command line: on a Mac Orca installs it in /usr/local/bin from its Settings; on Linux the desktop app's own copy is used) or **Open in your browser**; tick **Always** to stop asking, Alt (Option) + click to choose again. Without the `orca` command, links open in your browser with a short note.
 
 ## What is kept between starts
 
@@ -168,7 +173,7 @@ open the panel.
   all mailboxes and stays after you remove one.
 - Suggestions for colleagues you never exchanged mail with: that needs the Google directory or
   Microsoft people permissions, and a new sign-in of each mailbox.
-- Search, folders other than the Inbox, labels, attachments to download or add, forwarding.
+- Search, folders other than the Inbox, labels, adding attachments, forwarding.
 - HTML in what you write: mail goes out as plain text.
 - Work or school Microsoft 365 mailboxes may need their admin to approve the app.
 

@@ -1,4 +1,5 @@
 // Gmail (Gmail API) and Outlook (Microsoft Graph) behind one shape, so the worker does not care.
+import { INLINE_IMAGE_BYTES } from './images'
 import { buildRaw, decodeHeader, fromBase64Url, htmlToText, parseAddresses, quote, toBase64Url } from './mime'
 import { fail } from './oauth'
 import type { MailFull, MailSummary, Person } from './protocol'
@@ -23,10 +24,15 @@ export interface MailApi {
   /** People on the mails the mailbox's own search finds for `query` (from, to, cc). */
   searchPeople(query: string): Promise<Person[]>
   /**
-   * The images inside a mail, by Content-ID (no < >), each at most `cap` bytes; fetched together,
-   * once per mail, as a newsletter may hold many.
+   * The images inside a mail, by Content-ID (no < >), each at most `cap` bytes and all together
+   * at most INLINE_IMAGE_BYTES; fetched together, once per mail, as a newsletter may hold many.
    */
   inlineImages(id: string, cap: number): Promise<Record<string, string>>
+  /**
+   * The `index`-th attached file of a mail (the order of `MailFull.files`) as base64, or null when
+   * it is not there or bigger than `cap` bytes.
+   */
+  attachment(id: string, index: number, cap: number): Promise<{ name: string; type: string; base64: string } | null>
 }
 
 /** A Content-ID as compared: no angle brackets, no spaces. */
@@ -93,14 +99,16 @@ function gmailSummary(accountId: string, m: GMessage): MailSummary {
 }
 
 /** The best body of a Gmail payload (HTML over text) and the attached files. */
-export function gmailBody(payload: GPart | undefined): { html: string | null; text: string | null; files: { name: string; size: number }[] } {
+export function gmailBody(payload: GPart | undefined): { html: string | null; text: string | null; files: { name: string; size: number }[]; parts: GPart[] } {
   let html: string | null = null
   let text: string | null = null
   const files: { name: string; size: number }[] = []
+  const parts: GPart[] = []
   const walk = (p: GPart | undefined) => {
     if (!p) return
     if (p.filename && p.body?.attachmentId) {
       files.push({ name: p.filename, size: p.body.size ?? 0 })
+      parts.push(p)
       return
     }
     if (p.body?.data) {
@@ -110,7 +118,7 @@ export function gmailBody(payload: GPart | undefined): { html: string | null; te
     for (const c of p.parts ?? []) walk(c)
   }
   walk(payload)
-  return { html, text, files }
+  return { html, text, files, parts }
 }
 
 export function gmail(accountId: string, me: Person, http: Http): MailApi {
@@ -158,6 +166,14 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
         files: body.files
       }
     },
+    async attachment(id, index, cap) {
+      const m = await http<GMessage>('GET', `${GMAIL}/messages/${id}?format=full`)
+      const part = gmailBody(m.payload).parts[index]
+      if (!part?.body?.attachmentId || (part.body.size ?? 0) > cap) return null
+      const got = await http<{ data?: string }>('GET', `${GMAIL}/messages/${id}/attachments/${part.body.attachmentId}`, undefined, undefined, FILE_CALL_MS)
+      if (!got.data) return null
+      return { name: part.filename ?? 'file', type: part.mimeType ?? 'application/octet-stream', base64: got.data.replace(/-/g, '+').replace(/_/g, '/') }
+    },
     setRead: (id, read) => modify(id, read ? { removeLabelIds: ['UNREAD'] } : { addLabelIds: ['UNREAD'] }),
     archive: (id) => modify(id, { removeLabelIds: ['INBOX'] }),
     async send(mail, draft) {
@@ -201,6 +217,9 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
         for (const c of p.parts ?? []) walk(c)
       }
       walk(m.payload)
+      // The first ones, up to the budget of one mail.
+      let budget = INLINE_IMAGE_BYTES
+      parts.splice(0, parts.length, ...parts.filter((x) => (budget -= x.part.body?.size ?? 0) >= 0))
       const out: Record<string, string> = {}
       await pool(parts, 4, async ({ cid, part }) => {
         let data = part.body?.data
@@ -319,6 +338,15 @@ export function outlook(accountId: string, http: Http): MailApi {
       const page = await http<{ value?: GraphMessage[] }>('GET', `${GRAPH}/messages?$search=${q}&$top=15&$select=from,toRecipients,ccRecipients`)
       return (page.value ?? []).flatMap((m) => [person(m.from), ...(m.toRecipients ?? []).map(person), ...(m.ccRecipients ?? []).map(person)])
     },
+    async attachment(id, index, cap) {
+      // The same list and order as `get` (not inline), then the one file read whole.
+      const list = await http<{ value?: { id: string; isInline?: boolean; size?: number }[] }>('GET', `${msg(id)}/attachments?$select=id,isInline,size`)
+      const file = (list.value ?? []).filter((f) => !f.isInline)[index]
+      if (!file || (file.size ?? 0) > cap * 1.4 + 4096) return null
+      const one = await http<{ name?: string; contentType?: string; contentBytes?: string }>('GET', `${msg(id)}/attachments/${encodeURIComponent(file.id)}`, undefined, undefined, FILE_CALL_MS)
+      if (!one.contentBytes) return null
+      return { name: one.name ?? 'file', type: one.contentType ?? 'application/octet-stream', base64: one.contentBytes }
+    },
     async inlineImages(id, cap) {
       // contentId and contentBytes belong to fileAttachment: the list selects base fields only,
       // then each small inline attachment is read whole.
@@ -326,7 +354,8 @@ export function outlook(accountId: string, http: Http): MailApi {
         'GET',
         `${msg(id)}/attachments?$select=id,isInline,size`
       )
-      const small = (list.value ?? []).filter((a) => a.isInline && (a.size ?? 0) <= cap * 1.4 + 2048)
+      let budget = INLINE_IMAGE_BYTES * 1.4
+      const small = (list.value ?? []).filter((a) => a.isInline && (a.size ?? 0) <= cap * 1.4 + 2048 && (budget -= a.size ?? 0) >= 0)
       const out: Record<string, string> = {}
       await pool(small, 4, async (a) => {
         const one = await http<{ contentId?: string; contentBytes?: string }>('GET', `${msg(id)}/attachments/${encodeURIComponent(a.id)}`).catch(() => null)
@@ -343,6 +372,8 @@ export function outlook(accountId: string, http: Http): MailApi {
  * settle), as Orca ends a panel request after 30 s.
  */
 export const CALL_MS = 12_000
+/** A whole attached file (up to 15 MB) may take longer than one usual call. */
+export const FILE_CALL_MS = 25_000
 
 /**
  * A send waits longer: cut short, it may still have gone out, and the person would send it twice.

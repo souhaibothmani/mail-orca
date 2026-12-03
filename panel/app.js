@@ -1,6 +1,7 @@
 // The mail panel: plain DOM in Orca's sandboxed frame. It talks only to the plugin's own worker
 // (`orca.plugin.request` / `orca.plugin.on`), which is the part that calls Gmail and Outlook.
 // Screens: Inbox (all mailboxes, or one) -> Mail -> Compose; Mailboxes for setup and sign-in.
+import { openLink } from './links.js'
 import { mailBody } from './mailbody.js'
 import {
   ALL,
@@ -39,6 +40,8 @@ const ICONS = {
   users:
     '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+  image: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
   clip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
@@ -446,7 +449,12 @@ const newAppForm = (provider = 'gmail') => ({ provider, label: '', clientId: '',
 /** A link in a mail: http(s) opens in the browser, mailto: starts a mail here. */
 function onMailLink(href) {
   if (!/^mailto:/i.test(href)) {
-    void orca.shell?.openExternal(href)
+    // In Orca's browser or the computer's, as the person chooses (see links.js).
+    openLink(href, {
+      inOrca: (u) => request('link.orca', { url: u }),
+      outside: (u) => orca.shell?.openExternal(u),
+      onError: (text) => ((S.error = text), render())
+    })
     return
   }
   let to = href.slice(7).split('?')[0]
@@ -467,7 +475,27 @@ function buildBody(mail) {
     S.bodyEl !== el
       ? Promise.resolve(null)
       : request('mail.image', { accountId: mail.accountId, id: mail.id, src })
-          .then((a) => a.data)
+          // Still downloading when its answer was due: asked once more (a "no" is final).
+          .then(async (a) => (!a.later || S.bodyEl !== el ? a : (await new Promise((r) => setTimeout(r, 2000)), request('mail.image', { accountId: mail.accountId, id: mail.id, src }))))
+          .then(async (a) => {
+            if (a.data || !a.pieces) return a.data
+            // A big image (a newsletter banner): its data: URL in pieces, one answer each. Pushed
+            // out of the worker's cache meanwhile: asked once more from the start.
+            const pieces = async (n) => {
+              let data = ''
+              for (let index = 0; index < n; index++) {
+                if (S.bodyEl !== el) return null
+                const p = await request('mail.imagePiece', { accountId: mail.accountId, id: mail.id, src, index })
+                if (!p.piece) return undefined
+                data += p.piece
+              }
+              return data
+            }
+            const first = await pieces(a.pieces)
+            if (first !== undefined) return first
+            const again = await request('mail.image', { accountId: mail.accountId, id: mail.id, src })
+            return again.data || (again.pieces ? ((await pieces(again.pieces)) ?? null) : null)
+          })
           .catch(() => null)
   )
   return el
@@ -822,14 +850,8 @@ function mailScreen() {
       ? h(
           'div',
           { class: 'files' },
-          h(
-            'div',
-            { class: 'k' },
-            `${m.files.length} attachment${m.files.length > 1 ? 's' : ''} (open the mail in ${providerName(account?.provider)} to download)`
-          ),
-          m.files.map((f) =>
-            h('div', { class: 'file' }, icon('clip'), h('span', { class: 'name' }, f.name), h('span', { class: 'size' }, sizeLabel(f.size)))
-          )
+          h('div', { class: 'k' }, `${m.files.length} attachment${m.files.length > 1 ? 's' : ''}`),
+          h('div', { class: 'tiles' }, m.files.map((f, i) => attachment(m, f, i)))
         )
       : null
   ])
@@ -1299,6 +1321,187 @@ function screen() {
 
 let lastScreen = ''
 
+// ---------- attachments: pictures shown, every file opened big or saved ----------
+
+/** Pictures up to this size show by themselves, as in Gmail; bigger files load on a click. */
+const AUTO_FILE_BYTES = 8 * 1024 * 1024
+const FILE_MAX = 15 * 1024 * 1024
+const PICTURE = /\.(png|jpe?g|gif|webp|bmp|avif)$/i
+/** Files of open mails: `${accountId}/${mailId}/${index}` -> { state, url, b64, image, name, type, error, mail }. */
+const fileState = new Map()
+const fileKey = (m, i) => `${m.accountId}/${m.id}/${i}`
+/** What the panel holds of downloaded files, at most (characters of base64 and data: URLs). */
+const FILE_HOLD_CHARS = 120 * 1024 * 1024
+
+/** Lets go of files of other mails first, oldest first, never one still loading. */
+function trimFileState(keepMail) {
+  const size = (e) => (e.b64?.length ?? 0) + (e.url?.length ?? 0)
+  let total = [...fileState.values()].reduce((a, e) => a + size(e), 0)
+  for (const pass of [false, true])
+    for (const [k, e] of fileState) {
+      if (total <= FILE_HOLD_CHARS) return
+      if (e.state === 'loading' || (!pass && e.mail === keepMail)) continue
+      fileState.delete(k)
+      total -= size(e)
+    }
+}
+
+/** Two downloads at a time: a mail with many photos does not ask for all of them at once. */
+const fileQueue = []
+let filesRunning = 0
+function nextFile() {
+  while (filesRunning < 2 && fileQueue.length) {
+    const job = fileQueue.shift()
+    filesRunning++
+    job().finally(() => {
+      filesRunning--
+      nextFile()
+    })
+  }
+}
+
+/** The file's meta and pieces from the worker; null when a piece went missing (asked again once). */
+async function fetchFile(ref) {
+  let meta = await request('mail.file', ref)
+  // Still on its way in the worker: asked again (each ask waits up to 25 s).
+  for (let n = 0; meta.wait && n < 8; n++) meta = await request('mail.file', ref)
+  if (meta.wait) throw new Error('The file is taking too long: try again.')
+  if (meta.missing) throw new Error(`This file is not available here: open the mail in your mail app.`)
+  let b64 = ''
+  for (let piece = 0; piece < meta.pieces; piece++) {
+    const p = await request('mail.filePiece', { ...ref, piece })
+    if (p.data == null) return null
+    b64 += p.data
+  }
+  return { meta, b64 }
+}
+
+/** Downloads an attachment through the worker, in pieces; a picture becomes a data: URL. */
+function loadFile(m, i) {
+  const key = fileKey(m, i)
+  const had = fileState.get(key)
+  if (had && (had.state === 'loading' || had.state === 'ready')) return had.done ?? Promise.resolve(had)
+  const entry = { state: 'loading', mail: `${m.accountId}/${m.id}` }
+  fileState.set(key, entry)
+  entry.done = new Promise((resolve) =>
+    fileQueue.push(async () => {
+      // The mail was left before its turn: nothing downloaded (opening it again asks again).
+      if (S.mail?.id !== m.id || S.mail?.accountId !== m.accountId) {
+        fileState.delete(key)
+        Object.assign(entry, { state: 'error', error: 'Not loaded.' })
+        return resolve(entry)
+      }
+      const ref = { accountId: m.accountId, id: m.id, index: i }
+      try {
+        // A piece gone from the worker's cache meanwhile: the whole file is asked once more.
+        const got = (await fetchFile(ref)) ?? (await fetchFile(ref))
+        if (!got) throw new Error('The file did not arrive whole: try again.')
+        const { meta, b64 } = got
+        // A picture keeps only its data: URL; another file its bytes, until it is saved.
+        Object.assign(entry, { state: 'ready', name: meta.name, type: meta.type, image: meta.image, b64: meta.image ? null : b64, url: meta.image ? `data:${meta.image};base64,${b64}` : null })
+      } catch (e) {
+        Object.assign(entry, { state: 'error', error: e?.message || 'The file did not load.' })
+      }
+      trimFileState(entry.mail)
+      render()
+      resolve(entry)
+    })
+  )
+  nextFile()
+  return entry.done
+}
+
+function bytesOf(b64) {
+  const s = atob(b64)
+  const out = new Uint8Array(s.length)
+  for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i)
+  return out
+}
+
+/** Only the name: no folders from what the sender wrote. */
+const baseName = (name) => String(name || 'file').split(/[\\/]/).pop().replace(/^\.+/, '') || 'file'
+
+/**
+ * Save: the file goes to Orca's save dialog. Orca needs it right after a click: a file that had to
+ * download first asks for a second click.
+ */
+async function saveFile(m, f, i) {
+  const was = fileState.get(fileKey(m, i))?.state
+  const started = Date.now()
+  const e = await loadFile(m, i)
+  if (e.state !== 'ready') return (S.error = e.error), render()
+  if (was !== 'ready' && Date.now() - started > 3000) return (S.error = 'Downloaded. Click Save again to choose where to keep it.'), render()
+  const b64 = e.b64 ?? (e.url ? e.url.slice(e.url.indexOf(',') + 1) : '')
+  try {
+    await orca.files?.saveAs({ suggestedName: baseName(e.name || f.name), mimeType: e.type || undefined, data: bytesOf(b64).buffer })
+    // Saved: the bytes of a file that is not a picture are let go (a new click downloads again).
+    if (!e.url) fileState.delete(fileKey(m, i))
+  } catch (err) {
+    const gesture = err?.code === 'not_permitted' || /activation|gesture|click/i.test(err?.message ?? '')
+    S.error = gesture ? 'Downloaded. Click Save again to choose where to keep it.' : err?.message || 'Not saved.'
+    render()
+  }
+}
+
+/** One attachment: a picture as a small square (big on a click), any other file as a card with Save. */
+function attachment(m, f, i) {
+  const e = fileState.get(fileKey(m, i))
+  const picture = PICTURE.test(f.name) && f.size <= FILE_MAX
+  // After this render: loading redraws, and a redraw inside a redraw would show an older card.
+  if (picture && !e && f.size <= AUTO_FILE_BYTES) queueMicrotask(() => void loadFile(m, i))
+  const save = h('button', { class: 'tile-save', title: `Save ${f.name}`, 'aria-label': `Save ${f.name}`, onclick: () => void saveFile(m, f, i) }, icon('download'))
+  if (picture && e?.state === 'ready' && e.url)
+    return h(
+      'span',
+      { class: 'tile' },
+      h('button', { class: 'tile-open', key: `file-${i}`, title: f.name, 'aria-label': `Open ${f.name}`, onclick: () => ((S.lightbox = { url: e.url, name: f.name, opener: `file-${i}` }), render()) }, h('img', { src: e.url, alt: '' })),
+      save
+    )
+  const ext = (f.name.includes('.') ? f.name.split('.').pop() : '').slice(0, 6).toUpperCase()
+  const status = e?.state === 'loading' ? 'Loading…' : e?.state === 'error' ? e.error : [ext || 'File', sizeLabel(f.size)].join(' · ')
+  return h(
+    'button',
+    {
+      class: `file-card${e?.state === 'error' ? ' failed' : ''}`,
+      key: `file-${i}`,
+      title: f.size > FILE_MAX ? `${f.name}: too big to open here (over 15 MB)` : `Save ${f.name}`,
+      disabled: f.size > FILE_MAX || e?.state === 'loading',
+      // A picture not loaded yet loads; anything else (also a "picture" that is not one) saves.
+      onclick: () => void (picture && e?.state !== 'ready' ? loadFile(m, i) : saveFile(m, f, i))
+    },
+    h('span', { class: 'file-card-icon' }, icon(e?.state === 'loading' ? 'refresh' : picture ? 'image' : 'clip', e?.state === 'loading' ? 'spin' : '')),
+    h('span', { class: 'file-card-text' }, h('span', { class: 'file-card-name' }, f.name), h('span', { class: 'file-card-kind' }, status))
+  )
+}
+
+/** A picture over the whole panel: Esc, ✕ or a click outside closes it. */
+function lightbox() {
+  const box = S.lightbox
+  if (!box) return null
+  const close = () => {
+    const opener = box.opener
+    S.lightbox = null
+    render()
+    if (opener) root.querySelector(`[data-k="${CSS.escape(opener)}"]`)?.focus()
+  }
+  return h(
+    'div',
+    { class: 'lightbox', role: 'dialog', 'aria-modal': 'true', 'aria-label': box.name, onclick: close },
+    h('div', { class: 'lightbox-bar', onclick: (ev) => ev.stopPropagation() }, h('span', { class: 'lightbox-name' }, box.name), h('button', { class: 'icon-btn', key: 'lightbox-close', title: 'Close', 'aria-label': 'Close', onclick: close }, icon('x'))),
+    h('img', { class: 'lightbox-img', src: box.url, alt: box.name, onclick: (ev) => ev.stopPropagation() })
+  )
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && S.lightbox) {
+    e.stopPropagation()
+    const opener = S.lightbox.opener
+    S.lightbox = null
+    render()
+    if (opener) root.querySelector(`[data-k="${CSS.escape(opener)}"]`)?.focus()
+  }
+}, true)
+
 function render() {
   const active = document.activeElement
   const key = active && active.dataset ? active.dataset.k : undefined
@@ -1316,7 +1519,12 @@ function render() {
     old.disabled = fresh.disabled
     fresh.replaceWith(old)
   }
-  root.replaceChildren(next)
+  // A picture opened big covers the screen; what is behind cannot be reached.
+  const over = S.screen === 'mail' ? lightbox() : null
+  if (!over) S.lightbox = null
+  next.inert = Boolean(over)
+  root.replaceChildren(...[next, over].filter(Boolean))
+  if (over && !root.contains(document.activeElement)) root.querySelector('[data-k="lightbox-close"]')?.focus()
   for (const el of root.querySelectorAll('textarea')) autoGrow(el)
   const body = root.querySelector('[data-k="body"]')
   if (body && same) body.scrollTop = scroll

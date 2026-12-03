@@ -5,10 +5,15 @@
 // when the connection is made (Node's `lookup` hook). A name that points at 127.0.0.1, or that
 // changes its answer between two lookups, never reaches the local network.
 
-/** Largest image handed to the panel: its base64 must fit a 1 MiB answer. */
-export const MAX_IMAGE_BYTES = 700_000
+/**
+ * Largest image shown: a newsletter's banner can be several MB. Past one answer's size (1 MiB) the
+ * panel takes it in pieces (`mail.imagePiece`).
+ */
+export const MAX_IMAGE_BYTES = 8_000_000
+/** All the images inside one mail (`cid:`) together, at most: a reply with many photos stays bounded. */
+export const INLINE_IMAGE_BYTES = 30_000_000
 
-const TYPES = new Set(['image/png', 'image/gif', 'image/jpeg', 'image/webp', 'image/bmp'])
+const TYPES = new Set(['image/png', 'image/gif', 'image/jpeg', 'image/webp', 'image/bmp', 'image/avif'])
 
 /** The image type of some bytes, by their first bytes (a server's Content-Type can be wrong). */
 export function sniff(bytes: Uint8Array): string | null {
@@ -18,6 +23,8 @@ export function sniff(bytes: Uint8Array): string | null {
   if (b(0) === 0xff && b(1) === 0xd8 && b(2) === 0xff) return 'image/jpeg'
   if (b(0) === 0x52 && b(1) === 0x49 && b(2) === 0x46 && b(3) === 0x46 && b(8) === 0x57 && b(9) === 0x45 && b(10) === 0x42 && b(11) === 0x50) return 'image/webp'
   if (b(0) === 0x42 && b(1) === 0x4d) return 'image/bmp'
+  // ISO box "ftyp" with an AVIF brand (still or sequence).
+  if (b(4) === 0x66 && b(5) === 0x74 && b(6) === 0x79 && b(7) === 0x70 && b(8) === 0x61 && b(9) === 0x76 && b(10) === 0x69 && (b(11) === 0x66 || b(11) === 0x73)) return 'image/avif'
   return null
 }
 

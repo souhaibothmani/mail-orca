@@ -52,6 +52,11 @@ test('only real images become data: URLs, by their bytes', () => {
   assert.equal(I.toDataUrl(new TextEncoder().encode('<html><script>x</script>')), null, 'no HTML')
   assert.equal(I.toDataUrl(new Uint8Array(I.MAX_IMAGE_BYTES + 1).fill(0x89)), null, 'not too big')
   assert.equal(I.sniff(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), 'image/jpeg')
+  assert.equal(I.sniff(new Uint8Array([0, 0, 0, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x61, 0x76, 0x69, 0x66])), 'image/avif')
+  // A newsletter banner over one answer's size is still an image (sent in pieces).
+  const big = new Uint8Array(2_000_000)
+  big.set(PNG)
+  assert.match(I.toDataUrl(big) ?? '', /^data:image\/png;base64,/)
 })
 
 test('downloads: images, redirects checked again, never vs not now', async () => {

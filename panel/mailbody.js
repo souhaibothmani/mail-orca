@@ -56,7 +56,7 @@ function remoteImage(url) {
 
 function safeImage(url) {
   const { clean } = scheme(url)
-  return /^data:image\/(png|gif|jpe?g|webp|bmp);/i.test(clean) ? clean : null
+  return /^data:image\/(png|gif|jpe?g|webp|bmp|avif);/i.test(clean) ? clean : null
 }
 
 /** Copies one node of the parsed mail into `doc`, keeping only what the allowlist allows. */

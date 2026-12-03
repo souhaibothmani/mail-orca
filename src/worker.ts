@@ -6,8 +6,8 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refreshTokens } from './oauth'
 import type { Flow, Listener, OAuthApp, OAuthProvider, Tokens } from './oauth'
 import { formatPerson, replyRecipients, replySubject, splitRecipients } from './mime'
-import { MAX_IMAGE_BYTES, fetchImage, toDataUrl } from './images'
-import { createNotifier } from './notify'
+import { MAX_IMAGE_BYTES, fetchImage, sniff, toDataUrl } from './images'
+import { createNotifier, openInOrca } from './notify'
 import type { NotifierOptions } from './notify'
 import { remember, score, suggest } from './people'
 import type { Index } from './people'
@@ -1069,11 +1069,85 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** The cid: images of recent mails, fetched once per mail. */
   const inlineByMail = new Map<string, Promise<Record<string, string>>>()
 
+  /** One answer carries at most this much of an image's data: URL; a bigger one comes in pieces. */
+  const PIECE_CHARS = 700_000
+  const imageKey = (accountId: string, id: string, src: string) => {
+    const clean = src.trim()
+    return /^cid:/i.test(clean) ? `${accountId}\n${id}\n${clean.toLowerCase()}` : clean
+  }
+
+  /**
+   * Attached files, downloaded once on the first ask and kept for a few mails: the panel then takes
+   * them in pieces (one answer each), to show a picture or save a file.
+   */
+  const FILE_MAX_BYTES = 15 * 1024 * 1024
+  type FileJob = { name: string; type: string; base64: string; image: string | null; size: number } | null
+  const fileJobs = new Map<string, Promise<FileJob>>()
+  /** Characters of base64 held per finished job; unfinished jobs are never pushed out. */
+  const fileChars = new Map<string, number>()
+  const FILE_CACHE_CHARS = 80 * 1024 * 1024
+  const trimFiles = () => {
+    let total = [...fileChars.values()].reduce((a, b) => a + b, 0)
+    for (const [k, n] of fileChars) {
+      if (total <= FILE_CACHE_CHARS && fileJobs.size <= 40) break
+      fileJobs.delete(k)
+      fileChars.delete(k)
+      total -= n
+    }
+  }
+
+  orca.panels.handle('mail.file', async ({ accountId, id, index }) => {
+    if (!Number.isInteger(index) || index < 0 || index > 200) throw new Error('Unknown attachment.')
+    const account = await accountOf(accountId)
+    const key = `${accountId}\n${id}\n${index}`
+    let job = fileJobs.get(key)
+    if (!job) {
+      job = apiFor(account)
+        .attachment(id, index, FILE_MAX_BYTES)
+        .then((f): FileJob => {
+          if (!f) return null
+          // A picture is shown only when its bytes say so (never SVG or HTML).
+          const head = Buffer.from(f.base64.slice(0, 64), 'base64')
+          const pad = f.base64.endsWith('==') ? 2 : f.base64.endsWith('=') ? 1 : 0
+          return { ...f, image: sniff(head), size: Math.floor((f.base64.length * 3) / 4) - pad }
+        })
+      fileJobs.set(key, job)
+      job.then(
+        (f) => {
+          // Finished: it now counts against the cache, oldest finished out first.
+          if (fileJobs.get(key) !== job) return
+          fileChars.set(key, f?.base64.length ?? 0)
+          trimFiles()
+        },
+        // A failed download is tried again on the next ask.
+        () => fileJobs.get(key) === job && fileJobs.delete(key)
+      )
+    }
+    // Still downloading: the panel asks again in a moment (Orca ends a request after 30 s).
+    const f = await within<FileJob | 'wait'>(job, ANSWER_MS, () => 'wait')
+    if (f === 'wait') return { wait: true as const }
+    if (!f) return { missing: true as const }
+    return { name: f.name, type: f.type, image: f.image, size: f.size, pieces: Math.ceil(f.base64.length / PIECE_CHARS) }
+  })
+
+  orca.panels.handle('mail.filePiece', async ({ accountId, id, index, piece }) => {
+    const f = await (fileJobs.get(`${accountId}\n${id}\n${index}`) ?? Promise.resolve(null)).catch(() => null)
+    if (!f || !Number.isInteger(piece) || piece < 0 || piece * PIECE_CHARS >= f.base64.length) return { data: null }
+    return { data: f.base64.slice(piece * PIECE_CHARS, (piece + 1) * PIECE_CHARS) }
+  })
+
+  /** A piece of an image already fetched for `mail.image` (a newsletter banner of a few MB). */
+  orca.panels.handle('mail.imagePiece', async ({ accountId, id, src, index }) => {
+    const data = await (images.get(imageKey(accountId, id, src)) ?? Promise.resolve(null)).catch(() => null)
+    if (!data || !Number.isInteger(index) || index < 0 || index * PIECE_CHARS >= data.length) return { piece: null }
+    return { piece: data.slice(index * PIECE_CHARS, (index + 1) * PIECE_CHARS) }
+  })
+
   orca.panels.handle('mail.image', async ({ accountId, id, src }) => {
     const account = await accountOf(accountId)
     const clean = src.trim()
     const isCid = /^cid:/i.test(clean)
-    const key = isCid ? `${accountId}\n${id}\n${clean.toLowerCase()}` : clean
+    const key = imageKey(accountId, id, src)
     let pending = images.get(key)
     if (!pending) {
       pending = (async (): Promise<string | null> => {
@@ -1084,7 +1158,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             all = apiFor(account).inlineImages(id, MAX_IMAGE_BYTES)
             inlineByMail.set(mailKey, all)
             // A few mails only: their images are held whole until the next mails push them out.
-            if (inlineByMail.size > 4) inlineByMail.delete(inlineByMail.keys().next().value as string)
+            if (inlineByMail.size > 2) inlineByMail.delete(inlineByMail.keys().next().value as string)
             // A failed read is tried again next time.
             all.catch(() => inlineByMail.delete(mailKey))
           }
@@ -1110,10 +1184,22 @@ export default function activate(orca: OrcaWorkerApi): void {
       pending.catch(() => images.delete(key))
     }
     // Too slow (a hop chain, a big mail): no image now; the fetch may still land in the cache.
-    return { data: await within(pending, ANSWER_MS, () => null).catch(() => null) }
+    const LATE = Symbol('late')
+    const data = await within<string | null | typeof LATE>(pending, ANSWER_MS, () => LATE).catch(() => null)
+    // Still on its way: the panel may ask once more (a "no" is final and not asked again).
+    if (data === LATE) return { data: null, later: true }
+    // Bigger than one answer: the panel asks for the pieces.
+    if (data && data.length > PIECE_CHARS) return { data: null, pieces: Math.ceil(data.length / PIECE_CHARS) }
+    return { data }
   })
 
   /** What a reply starts with: who it goes to and its subject. The panel fills its fields with it. */
+  /** A web link in Orca's own browser (the panel asked the person where to open it). */
+  orca.panels.handle('link.orca', async ({ url }) => {
+    await openInOrca(String(url ?? ''))
+    return { ok: true as const }
+  })
+
   orca.panels.handle('mail.replyTo', ({ accountId, id, all }) =>
     within(
       (async () => {

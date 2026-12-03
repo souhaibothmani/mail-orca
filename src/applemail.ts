@@ -1,6 +1,7 @@
 // Apple Mail on this Mac, as a mailbox: Mail keeps the sign-in (for Outlook.com too, with Apple's own
 // Microsoft approval), and the worker drives it with JavaScript for Automation through `osascript`.
 // Each action is one small script; it gets its input as JSON in argv and answers JSON.
+import { INLINE_IMAGE_BYTES } from './images'
 import { decodeHeader, htmlToText, parseAddresses, parseMessage, quote } from './mime'
 import { fail } from './oauth'
 import type { MailApi } from './providers'
@@ -291,10 +292,19 @@ export function appleMail(accountId: string, account: string, me: Person, runner
     },
     // Mail's own search over AppleScript is slow; the people already seen are enough here.
     searchPeople: async () => [],
+    async attachment(id, index, cap) {
+      const r = await call<{ source: string }>(SCRIPTS.get, { id })
+      const p = parseMessage(r.source, { files: true })
+      const file = p.files[index]
+      const data = p.fileData?.[index]
+      if (!file || !data || file.size > cap) return null
+      return { name: file.name, type: data.type, base64: data.base64 }
+    },
     async inlineImages(id, cap) {
       const r = await call<{ source: string }>(SCRIPTS.get, { id })
       const out: Record<string, string> = {}
-      for (const [cid, img] of Object.entries(parseMessage(r.source, { inline: true }).inline)) if (img.size <= cap) out[cid] = img.base64
+      let budget = INLINE_IMAGE_BYTES
+      for (const [cid, img] of Object.entries(parseMessage(r.source, { inline: true }).inline)) if (img.size <= cap && (budget -= img.size) >= 0) out[cid] = img.base64
       return out
     }
   }
