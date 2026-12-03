@@ -1030,7 +1030,7 @@ test('slow server: a send answers "pending" then "sent" (or gives the mail back)
       if (/\/messages\/g1\?format=full/.test(String(input))) throw new Error('socket hang up')
       return real(input, init)
     }) as typeof fetch
-    await assert.rejects(worker.request('mail.send', { ...out, reply: { id: 'g1', all: false } }), (e: Error) => !/Maybe sent/.test(e.message))
+    await assert.rejects(worker.request('mail.send', { ...out, reply: { id: 'g1', all: false } }), (e: unknown) => !/Maybe sent/.test((e as Error).message))
     main.useTimings({ settle: 50, answer: 50, reload: 50, send: 50, search: 50 })
     globalThis.fetch = (async (input: string, init?: RequestInit) => {
       const u = String(input)
