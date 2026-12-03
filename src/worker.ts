@@ -40,6 +40,14 @@ const NOTIFY_KEY = 'notify'
 const STALE_BASELINE_MS = 15 * 60_000
 /** The worker reloads by itself this often (it keeps running: the plugin has a status bar item). */
 const TICK_MS = 60_000
+/** An archive or read change answers the panel after this long at most (see settle). */
+let SETTLE_MS = 8_000
+/** Tests: a short settle time, so a slow action needs no 8 s wait. */
+export function useSettleMs(ms: number | null): void {
+  SETTLE_MS = ms ?? 8_000
+}
+/** A call to Google or Microsoft slower than this is logged, to find slow steps later. */
+const SLOW_MS = 4_000
 const COLORS_KEY = 'colors'
 const tokenKey = (accountId: string) => `token.${accountId}`
 
@@ -306,11 +314,16 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function apiFor(account: Account): MailApi {
     const http = async <T>(method: string, url: string, body?: unknown, headers?: Record<string, string>): Promise<T> => {
+      const started = Date.now()
       try {
         return await call<T>(await tokenFor(account), method, url, body, headers)
       } catch (e) {
         if ((e as Fail).code !== 'expired') throw e
         return call<T>(await tokenFor(account, true), method, url, body, headers)
+      } finally {
+        const ms = Date.now() - started
+        // Host and the first two path parts only: no ids, no tokens in the log.
+        if (ms > SLOW_MS) log(`slow ${method} ${new URL(url).host}${new URL(url).pathname.split('/').slice(0, 3).join('/')}: ${ms} ms`)
       }
     }
     const me = { name: account.name, email: account.email }
@@ -852,18 +865,45 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { mail: { ...mail, unread: false } }
   })
 
+  /**
+   * An archive or read change the panel already shows as done. It answers when it is done, or
+   * after SETTLE_MS at most: then it goes on behind, and only a failure is told to the panels
+   * (`mail.failed`), so a slow mail server never runs into Orca's 30 s limit for a request.
+   */
+  async function settle(accountId: string, id: string, action: 'archive' | 'read', work: () => Promise<void>): Promise<{ ok: true }> {
+    const done = work()
+    const first = await Promise.race([
+      done.then(
+        () => 'done' as const,
+        () => 'failed' as const
+      ),
+      new Promise<'slow'>((r) => setTimeout(() => r('slow'), SETTLE_MS))
+    ])
+    if (first === 'failed') await done
+    if (first === 'slow') {
+      log(`${action} ${accountId} still running after ${SETTLE_MS} ms; it goes on behind`)
+      done.catch((e: Error) => {
+        log(`${action} ${accountId} failed after the answer: ${e.message}`)
+        orca.panels.post('mail.failed', { accountId, id, action, error: e.message })
+      })
+    }
+    return { ok: true }
+  }
+
   orca.panels.handle('mail.archive', async ({ accountId, id }) => {
     const api = apiFor(await accountOf(accountId))
-    await onMail(accountId, id, () => api.archive(id))
-    changeMail(accountId, id, { archived: true })
-    return { ok: true as const }
+    return settle(accountId, id, 'archive', async () => {
+      await onMail(accountId, id, () => api.archive(id))
+      changeMail(accountId, id, { archived: true })
+    })
   })
 
   orca.panels.handle('mail.setRead', async ({ accountId, id, read }) => {
     const api = apiFor(await accountOf(accountId))
-    await onMail(accountId, id, () => api.setRead(id, read))
-    changeMail(accountId, id, { unread: !read })
-    return { ok: true as const }
+    return settle(accountId, id, 'read', async () => {
+      await onMail(accountId, id, () => api.setRead(id, read))
+      changeMail(accountId, id, { unread: !read })
+    })
   })
 
   orca.panels.handle('mail.send', async (out: Outgoing) => {

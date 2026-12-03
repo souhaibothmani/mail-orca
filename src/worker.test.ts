@@ -946,3 +946,40 @@ test('news after a failed reload still notifies; a copy older than 15 minutes is
   assert.equal(later.host.callsOf('notifications.show').length, 0)
   await later.deactivate()
 })
+
+test('a slow archive answers early and finishes behind; a slow failure is told to the panels', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  main.useSettleMs(50)
+  const real = globalThis.fetch
+  let fails = false
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (String(input).endsWith('/modify')) {
+      await new Promise((r) => setTimeout(r, 200))
+      if (fails) return new Response('', { status: 500 })
+    }
+    return real(input, init)
+  }) as typeof fetch
+  try {
+    const started = Date.now()
+    assert.deepEqual(await worker.request('mail.archive', { accountId: 'gmail:me@gmail.com', id: 'g2' }), { ok: true })
+    assert.ok(Date.now() - started < 180, 'answered before the server did')
+    await new Promise((r) => setTimeout(r, 300))
+    assert.ok(worker.posts.some((p) => p.event === 'mail.changed' && (p.payload as { id: string }).id === 'g2'), 'done behind')
+    assert.ok(!api.gmail.find((m) => m.id === 'g2')?.labelIds.includes('INBOX'))
+
+    fails = true
+    assert.deepEqual(await worker.request('mail.setRead', { accountId: 'gmail:me@gmail.com', id: 'g1', read: true }), { ok: true })
+    await new Promise((r) => setTimeout(r, 300))
+    const failed = worker.posts.find((p) => p.event === 'mail.failed')?.payload as { id: string; action: string } | undefined
+    assert.deepEqual([failed?.id, failed?.action], ['g1', 'read'])
+
+    // A quick failure still answers as an error, as before.
+    globalThis.fetch = (async () => new Response('', { status: 500 })) as typeof fetch
+    await assert.rejects(worker.request('mail.archive', { accountId: 'gmail:me@gmail.com', id: 'g1' }), /500/)
+  } finally {
+    globalThis.fetch = real
+    main.useSettleMs(null)
+  }
+  await worker.deactivate()
+})

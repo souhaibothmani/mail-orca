@@ -1332,6 +1332,11 @@ orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
   if (S.data?.loadedAt !== loadedAt) void load(false, true)
 })
 orca.plugin.on('mail.changed', (change) => applyChange(change))
+// An archive or read change that answered early failed later: say so, and take the worker's rows.
+orca.plugin.on('mail.failed', ({ action, error }) => {
+  S.error = `${action === 'archive' ? 'Not archived' : 'Read state not saved'}: ${error}`
+  void load(false, true)
+})
 /**
  * A notification was clicked (or shown while the panel was away): open its mail, or the inbox of
  * its mailbox when it stood for several new mails.

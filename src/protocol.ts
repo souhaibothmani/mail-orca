@@ -60,6 +60,8 @@ declare module 'orca' {
     'inbox.reloaded': { loadedAt: number }
     /** A message left the inbox (archived) or changed (read state) here or in another panel. */
     'mail.changed': { accountId: string; id: string; archived?: boolean; unread?: boolean }
+    /** An archive or read change that answered before it finished failed later: undo it in the rows. */
+    'mail.failed': { accountId: string; id: string; action: 'archive' | 'read'; error: string }
     /** A notification was clicked: open what it points at. */
     'notify.open': { target: NotifyTarget }
     /** A sign-in that the worker finished by itself, or that failed. */

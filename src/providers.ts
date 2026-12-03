@@ -337,6 +337,12 @@ export function outlook(accountId: string, http: Http): MailApi {
   }
 }
 
+/**
+ * Longest wait for one call to Google or Microsoft. Orca gives a panel request 30 s in all, and
+ * an action may need a token renewal, the call, and once more after a 401.
+ */
+export const CALL_MS = 12_000
+
 /** One HTTP call to a provider, with the errors the panel understands. */
 export async function call<T>(token: string, method: string, url: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
   let response: Response
@@ -349,7 +355,7 @@ export async function call<T>(token: string, method: string, url: string, body?:
         ...headers
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(20_000)
+      signal: AbortSignal.timeout(CALL_MS)
     })
   } catch (error) {
     throw fail('unavailable', `Cannot reach the mail server: ${(error as Error).message}`)
