@@ -134,3 +134,40 @@ export function pickInto(value, caret, person) {
 export function emailsIn(value) {
   return [...value.matchAll(/[^\s<>,;"]+@[^\s<>,;"]+/g)].map((m) => m[0].toLowerCase())
 }
+
+const fold = (s) =>
+  String(s || '')
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .toLowerCase()
+
+/**
+ * Whether a row matches what is typed in the search: every word somewhere in the sender, the
+ * subject or the first words (accents and case do not matter).
+ * @param {MailSummary} m
+ * @param {string} query
+ */
+export function matchesQuery(m, query) {
+  const words = fold(query).split(/\s+/).filter(Boolean)
+  if (!words.length) return false
+  const text = fold(`${m.from?.name} ${m.from?.email} ${m.subject} ${m.snippet}`)
+  return words.every((w) => text.includes(w))
+}
+
+/**
+ * The search list: rows already loaded that match, and what the mailboxes' own search found,
+ * once each, newest first.
+ * @param {MailSummary[]} local
+ * @param {MailSummary[]} remote
+ */
+export function searchResults(local, remote) {
+  const seen = new Set()
+  const out = []
+  for (const m of [...local, ...remote]) {
+    const key = `${m.accountId}\n${m.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(m)
+  }
+  return out.sort((a, b) => b.date - a.date)
+}

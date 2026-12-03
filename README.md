@@ -29,6 +29,17 @@ Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailb
 **Archive** means what it means in each mailbox: in Gmail the mail leaves the Inbox (it stays in All
 Mail); in Outlook it moves to the Archive folder. The plugin never deletes mail.
 
+## Search
+
+**Cmd+F** (Ctrl+F), **/**, or the magnifier on top searches the mailboxes shown: All inboxes, or the
+one chosen in the switcher. The mails already loaded that match show at once; a moment after you
+stop typing, each mailbox's own search adds what it finds in every folder, older and archived mail
+included (Gmail's words like `from:`, `subject:` or `has:attachment` work too; Apple Mail searches
+its Inbox by subject and sender). Up to 25 per mailbox, newest first. Enter opens the newest, Esc
+closes the search; Back from a mail keeps it. A mailbox that does not answer within 20 s is named
+under the search box, the others still show. If Orca keeps Cmd+F for itself, use **/** or the
+magnifier.
+
 ## Notifications of new mail
 
 Each mailbox has a bell, in the switcher on top and in **Mailboxes**: off at first, so only the

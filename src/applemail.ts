@@ -79,6 +79,19 @@ export const SCRIPTS = {
   const end = input.offset + input.size
   return JSON.stringify({ mails: mails, next: end < order.length ? String(end) : null, unread: b.unreadCount() })`),
 
+  /** Inbox mails whose subject or sender holds the words, newest first (Mail's own filter). */
+  search: wrap(`
+  const b = inbox(account(input.account))
+  const found = b.messages.whose({ _or: [{ subject: { _contains: input.query } }, { sender: { _contains: input.query } }] })
+  const ids = found.id()
+  const dates = found.dateReceived()
+  const reads = found.readStatus()
+  const subjects = found.subject()
+  const senders = found.sender()
+  const rows = ids.map((id, i) => ({ id: String(id), at: dates[i] ? dates[i].getTime() : 0, read: reads[i], subject: subjects[i] || '', sender: senders[i] || '', snippet: null }))
+  rows.sort((x, y) => y.at - x.at)
+  return JSON.stringify(rows.slice(0, input.limit))`),
+
   /** One message: its raw source, parsed in the worker. */
   get: wrap(`
   const m = message(account(input.account), input.id)
@@ -289,6 +302,23 @@ export function appleMail(accountId: string, account: string, me: Person, runner
         replyId: mail.reply?.mail.id ?? null,
         all: mail.reply?.all ?? false
       }, SEND_MS)
+    },
+    async searchMail(query, limit, known) {
+      const rows = await call<Row[]>(SCRIPTS.search, { query, limit })
+      return rows.map((r) => {
+        const k = known.get(r.id)
+        return {
+          accountId,
+          id: r.id,
+          threadId: r.id,
+          from: parseAddresses(r.sender)[0] ?? { name: '', email: '' },
+          subject: decodeHeader(r.subject),
+          snippet: k?.snippet ?? '',
+          date: r.at,
+          unread: !r.read,
+          attachments: k?.attachments ?? false
+        }
+      })
     },
     // Mail's own search over AppleScript is slow; the people already seen are enough here.
     searchPeople: async () => [],

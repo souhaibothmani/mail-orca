@@ -81,6 +81,12 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
     const G = 'https://gmail.googleapis.com/gmail/v1/users/me'
     if (url.startsWith(G)) {
       const path = url.slice(G.length)
+      if (path.startsWith('/messages?maxResults=25&q=')) {
+        // The mail search: by subject or sender in the fake mails.
+        const q = decodeURIComponent(path.split('&q=')[1]).toLowerCase()
+        if (q === 'gmail-down') return new Response('', { status: 503 })
+        return json({ messages: gmail.filter((m) => `${m.subject} ${m.from}`.toLowerCase().includes(q)).map((m) => ({ id: m.id })) })
+      }
       if (path.startsWith('/messages?maxResults=6&q=')) {
         const q = decodeURIComponent(path.split('&q=')[1]).toLowerCase()
         return json({ messages: q.startsWith('ruben') ? [{ id: 'g1' }] : [] })
@@ -148,6 +154,15 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
       if (path.startsWith('/mailFolders/inbox/messages')) return json({ value: outlook })
       if (path.startsWith('/messages?$search=')) {
         calls.at(-1)!.url = decodeURIComponent(url)
+        if (url.includes('$select=id,')) {
+          // The mail search: a mail in another folder, with all summary fields.
+          const q = decodeURIComponent(url.split('$search=')[1].split('&')[0]).replace(/"/g, '').toLowerCase()
+          return json({
+            value: q.includes('plan')
+              ? [{ id: 'o-arch', conversationId: 'c', from: { emailAddress: { name: 'Ivy', address: 'ivy@north.test' } }, subject: 'Plan archived', bodyPreview: 'old', receivedDateTime: new Date(9000).toISOString(), isRead: true, hasAttachments: false }]
+              : []
+          })
+        }
         return json({
           value: [{ from: { emailAddress: { name: 'Rubi Lane', address: 'rubi@lane.test' } }, toRecipients: [], ccRecipients: [] }]
         })
@@ -1075,5 +1090,25 @@ test('slow server: a send answers "pending" then "sent" (or gives the mail back)
     globalThis.fetch = real
     main.useTimings(null)
   }
+  await worker.deactivate()
+})
+
+test('search across mailboxes: each mailbox searches every folder, newest first; a failing one is listed', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  const before = api.calls.length
+  const r = await worker.request('mail.search', { query: 'plan', view: 'all' })
+  assert.deepEqual(r.results.map((m) => [m.accountId, m.id]), [
+    ['outlook:me@outlook.com', 'o-arch'],
+    ['gmail:me@gmail.com', 'g1']
+  ])
+  assert.deepEqual(r.failed, [])
+  // g1 is in the kept inbox: no extra read for it.
+  assert.ok(!api.calls.slice(before).some((c) => /\/messages\/g1\?format=metadata/.test(c.url)))
+  const one = await worker.request('mail.search', { query: 'plan', view: 'gmail:me@gmail.com' })
+  assert.deepEqual(one.results.map((m) => m.id), ['g1'])
+  const down = await worker.request('mail.search', { query: 'gmail-down', view: 'all' })
+  assert.deepEqual(down.failed, ['Me@Gmail.com'])
+  assert.deepEqual((await worker.request('mail.search', { query: 'p', view: 'all' })).results, [], 'one letter: nothing asked')
   await worker.deactivate()
 })

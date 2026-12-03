@@ -21,6 +21,8 @@ export interface MailApi {
   setRead(id: string, read: boolean): Promise<void>
   archive(id: string): Promise<void>
   send(mail: Send, draft: boolean): Promise<void>
+  /** Mails the mailbox's own search finds for `query`, in every folder (newest first), at most `limit`. */
+  searchMail(query: string, limit: number, known: Map<string, MailSummary>): Promise<MailSummary[]>
   /** People on the mails the mailbox's own search finds for `query` (from, to, cc). */
   searchPeople(query: string): Promise<Person[]>
   /**
@@ -150,6 +152,14 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
     async unread() {
       const label = await http<{ messagesUnread?: number }>('GET', `${GMAIL}/labels/INBOX`)
       return label.messagesUnread ?? null
+    },
+    async searchMail(query, limit, known) {
+      // Gmail's own search syntax works too (from:, subject:, has:attachment).
+      const hits = await http<{ messages?: { id: string }[] }>('GET', `${GMAIL}/messages?maxResults=${limit}&q=${encodeURIComponent(query)}`)
+      const ids = (hits.messages ?? []).map((m) => m.id)
+      // A mail already in the kept inbox needs no read; the others, one small read each.
+      const rows = await pool(ids, 8, async (id) => known.get(id) ?? (await meta(id).then((m) => gmailSummary(accountId, m)).catch(() => null)))
+      return rows.filter((m): m is MailSummary => m !== null)
     },
     async get(id) {
       const m = await http<GMessage>('GET', `${GMAIL}/messages/${id}?format=full`)
@@ -288,6 +298,12 @@ export function outlook(accountId: string, http: Http): MailApi {
     async unread() {
       const box = await http<{ unreadItemCount?: number }>('GET', `${GRAPH}/mailFolders/inbox?$select=unreadItemCount`)
       return box.unreadItemCount ?? null
+    },
+    async searchMail(query, limit) {
+      // Graph's search over every folder; a quote would end the search string, so none go in.
+      const q = encodeURIComponent(`"${query.replace(/["\\]/g, ' ')}"`)
+      const page = await http<{ value?: GraphMessage[] }>('GET', `${GRAPH}/messages?$search=${q}&$top=${limit}&$select=${SUMMARY_FIELDS}`)
+      return (page.value ?? []).map((m) => outlookSummary(accountId, m))
     },
     async get(id) {
       const m = await http<GraphMessage>(

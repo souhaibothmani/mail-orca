@@ -66,6 +66,12 @@ const answers = {
   'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
   'app.save': (p) => { window.__appSaved = p; return state },
   'app.remove': () => state,
+  // The mailboxes' own search: here, one older mail that is not in the loaded rows.
+  'mail.search': async (r) => {
+    await new Promise((res) => setTimeout(res, 120))
+    const old = m(G, 'g-old', 'Nora Vale', 'nora@acme.test', 'Q1 plan: first draft', 'The very first numbers', 60 * 24 * 40)
+    return { results: /plan|nora/i.test(r.query) ? [old] : [], failed: [] }
+  },
   'account.notify': (r) => { const a = state.accounts.find((x) => x.id === r.accountId); if (r.on) a.notify = true; else delete a.notify; return state },
   'notify.pending': () => ({ target: null }),
   // A 2x2 blue PNG for every image, after a short wait as a real download would take.
