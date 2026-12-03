@@ -1025,6 +1025,12 @@ test('slow server: a send answers "pending" then "sent" (or gives the mail back)
       return real(input, init)
     }) as typeof fetch
     await assert.rejects(worker.request('mail.send', out), /^Error: Maybe sent: .*Check Sent before you send it again\.$/)
+    // A failure before the send call (here: the original of a reply cannot be read) is a sure "not sent".
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      if (/\/messages\/g1\?format=full/.test(String(input))) throw new Error('socket hang up')
+      return real(input, init)
+    }) as typeof fetch
+    await assert.rejects(worker.request('mail.send', { ...out, reply: { id: 'g1', all: false } }), (e: Error) => !/Maybe sent/.test(e.message))
     main.useTimings({ settle: 50, answer: 50, reload: 50, send: 50, search: 50 })
     globalThis.fetch = (async (input: string, init?: RequestInit) => {
       const u = String(input)

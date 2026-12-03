@@ -295,13 +295,18 @@ async function send(draft) {
   const c = S.compose
   if (!c || c.sending) return
   c.sending = true
+  // A new try: "Send anyway" only stays if this one is unclear again.
+  const wasMaybe = c.maybeSent
+  c.maybeSent = false
   try {
     const input = { accountId: c.accountId, to: c.to, cc: c.cc, subject: c.subject, body: c.body, draft }
     if (c.reply) input.reply = { id: c.reply.id, all: c.reply.all }
     const ok = await run(() => request('mail.send', input))
     if (!ok) {
       // The connection broke after the mail left: it may be out. The next send asks to be sure.
-      if (lastCode === 'unavailable' && /^Maybe sent/.test(S.error || '')) c.maybeSent = true
+      if (lastCode === 'unavailable' && /^Maybe (sent|saved)/.test(S.error || '')) c.maybeSent = true
+      // Refused before it went anywhere (a bad address): the earlier doubt still holds.
+      else if (lastCode === 'invalid_params') c.maybeSent = wasMaybe
       return
     }
     const back = c.from === 'mail' && S.mail ? 'mail' : 'inbox'
@@ -1355,6 +1360,7 @@ orca.plugin.on('mail.changed', (change) => applyChange(change))
 function openReturned() {
   if (S.compose || !S.returned.length) return
   S.compose = S.returned.shift()
+  if (S.compose.error) S.error = S.compose.error
   go('compose')
 }
 
@@ -1366,6 +1372,8 @@ orca.plugin.on('mail.failed', ({ action, error, sendId, maybeSent, outgoing }) =
     S.error = maybeSent ? `Maybe sent: ${error} Check Sent before you send it again.` : `Not sent: ${error}`
     if (kept) {
       kept.maybeSent = !!maybeSent
+      // Shown again when it opens, if another composer is open now.
+      kept.error = S.error
       S.returned.push(kept)
       openReturned()
     }

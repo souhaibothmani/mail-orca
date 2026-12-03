@@ -455,10 +455,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  orca.panels.handle('applemail.accounts', async () => ({ accounts: await listMailAccounts(runner) }))
+  orca.panels.handle('applemail.accounts', () =>
+    within(
+      listMailAccounts(runner).then((accounts) => ({ accounts })),
+      ANSWER_MS,
+      slowAnswer
+    )
+  )
 
   orca.panels.handle('applemail.add', async ({ name, email }) => {
-    const found = (await listMailAccounts(runner)).find((a) => a.name === name)
+    const found = (await within(listMailAccounts(runner), ANSWER_MS, slowAnswer)).find((a) => a.name === name)
     if (!found) throw fail('conflict', 'Apple Mail has no account with this name any more.')
     if (!found.emails.some((e) => e.toLowerCase() === email.toLowerCase())) throw fail('invalid_params', `${email} is not an address of ${name} in Apple Mail.`)
     const id = `applemail:${email.toLowerCase()}`
@@ -952,7 +958,7 @@ export default function activate(orca: OrcaWorkerApi): void {
    * A failed send whose mail may still have gone out: the connection broke or timed out after the
    * request left. The panel asks before sending it again.
    */
-  const maybeSent = (e: Fail) => e.code === 'unavailable'
+  const unclear = (e: Fail) => e.code === 'unavailable'
 
   orca.panels.handle('mail.send', async (out: Outgoing, context) => {
     const account = await accountOf(out.accountId)
@@ -965,8 +971,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     const sendId = randomBytes(6).toString('hex')
     // The answer and its follow-up go to the panel that sent, not to every open panel.
     const panel = { panel: context.panel.id }
+    // Set just before the send call: a failure before it (token, the original's read) is a sure "not sent".
+    let posted = false
+    const maybeSent = (e: Fail) => posted && unclear(e)
     const work = (async () => {
       const reply = out.reply ? { mail: await api.get(out.reply.id), all: out.reply.all } : undefined
+      posted = true
       await api.send({ to: to.people, cc: cc.people, subject: out.subject, text: out.body, reply }, out.draft)
       // People you write to are the best suggestions next time.
       learn([...to.people, ...cc.people], 3)
@@ -980,7 +990,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         orca.panels.post('mail.failed', { accountId: out.accountId, id: out.reply?.id ?? '', action: 'send', error: e.message, outgoing: out, sendId, maybeSent: maybeSent(e) }, panel)
       })
     } catch (e) {
-      if (maybeSent(e as Fail)) throw fail('unavailable', `Maybe sent: ${(e as Error).message} Check Sent before you send it again.`)
+      if (maybeSent(e as Fail))
+        throw fail(
+          'unavailable',
+          out.draft
+            ? `Maybe saved: ${(e as Error).message} Check Drafts before you save it again.`
+            : `Maybe sent: ${(e as Error).message} Check Sent before you send it again.`
+        )
       throw e
     }
     if (pending) {
