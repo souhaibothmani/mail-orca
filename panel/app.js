@@ -310,7 +310,8 @@ async function send(draft) {
     }
     const back = c.from === 'mail' && S.mail ? 'mail' : 'inbox'
     // Still on its way: the composer is kept aside and comes back if it fails (mail.failed).
-    if (ok.pending && ok.sendId) S.sends[ok.sendId] = { ...c, sending: false }
+    // Kept with the doubt it had before this try: a later clear failure must not drop it.
+    if (ok.pending && ok.sendId) S.sends[ok.sendId] = { ...c, sending: false, maybeSent: wasMaybe }
     S.compose = null
     go(back)
     openReturned()
@@ -1377,7 +1378,7 @@ orca.plugin.on('mail.failed', ({ action, error, sendId, maybeSent, outgoing }) =
         ? `Not saved: ${error}`
         : `Not sent: ${error}`
     if (kept) {
-      kept.maybeSent = !!maybeSent
+      kept.maybeSent = !!kept.maybeSent || !!maybeSent
       // Shown again when it opens, if another composer is open now.
       kept.error = S.error
       S.returned.push(kept)
