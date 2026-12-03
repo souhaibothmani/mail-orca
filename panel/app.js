@@ -115,6 +115,8 @@ const S = {
   appRemoveArmed: null,
   /** Apple Mail's accounts, once asked: null = not asked; { loading } while asking. */
   apple: null,
+  /** A composer whose send is still on its way (it comes back if the send fails). */
+  outgoing: null,
   /** The mailbox whose colour palette is open. */
   colorMenu: null,
   /** Suggestions under To or Cc: { key, items, index } */
@@ -296,9 +298,11 @@ async function send(draft) {
     const ok = await run(() => request('mail.send', input))
     if (!ok) return
     const back = c.from === 'mail' && S.mail ? 'mail' : 'inbox'
+    // Still on its way: the composer is kept aside and comes back if it fails (mail.failed).
+    if (ok.pending) S.outgoing = { ...c, sending: false }
     S.compose = null
     go(back)
-    notify(draft ? 'Draft saved in Drafts' : 'Sent')
+    notify(ok.pending ? (draft ? 'Saving the draft…' : 'Sending…') : draft ? 'Draft saved in Drafts' : 'Sent')
   } finally {
     if (S.compose) S.compose.sending = false
     render()
@@ -1334,8 +1338,23 @@ orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
 orca.plugin.on('mail.changed', (change) => applyChange(change))
 // An archive or read change that answered early failed later: say so, and take the worker's rows.
 orca.plugin.on('mail.failed', ({ action, error }) => {
+  if (action === 'send') {
+    // The mail did not go out: the composer comes back as it was, unless another one is open.
+    S.error = `Not sent: ${error}`
+    if (S.outgoing && !S.compose) {
+      S.compose = S.outgoing
+      go('compose')
+    }
+    S.outgoing = null
+    render()
+    return
+  }
   S.error = `${action === 'archive' ? 'Not archived' : 'Read state not saved'}: ${error}`
   void load(false, true)
+})
+orca.plugin.on('mail.sent', ({ draft }) => {
+  S.outgoing = null
+  notify(draft ? 'Draft saved in Drafts' : 'Sent')
 })
 /**
  * A notification was clicked (or shown while the panel was away): open its mail, or the inbox of

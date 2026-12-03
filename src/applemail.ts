@@ -156,7 +156,7 @@ export function osascriptRunner(log: (m: string) => void): Runner {
       if (process.platform !== 'darwin') throw Object.assign(new Error('Apple Mail works only when Orca runs on a Mac.'), { code: 'not_mac' })
       const { execFile } = await import('node:child_process')
       return new Promise<unknown>((resolve, reject) => {
-        execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, JSON.stringify(input)], { timeout: 60_000, maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
+        execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, JSON.stringify(input)], { timeout: 25_000, maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
           if (err) {
             // err.message holds the whole command line, script included: never show it.
             const why = err.killed || err.signal ? 'timed out' : /maxBuffer/i.test(err.message) ? 'TOO_BIG' : String(stderr || 'osascript failed')

@@ -52,7 +52,8 @@ declare module 'orca' {
      */
     'mail.image': { input: MailRef & { src: string }; output: { data: string | null } }
     /** Sends now, or saves in the mailbox's real Drafts folder (`draft: true`). */
-    'mail.send': { input: Outgoing; output: { ok: true } }
+    /** `pending`: still on its way after 20 s; `mail.sent` or `mail.failed` (with the mail) follows. */
+    'mail.send': { input: Outgoing; output: { ok: true; pending?: boolean } }
   }
   interface PluginPanelEvents {
     'accounts.changed': { at: number }
@@ -61,7 +62,9 @@ declare module 'orca' {
     /** A message left the inbox (archived) or changed (read state) here or in another panel. */
     'mail.changed': { accountId: string; id: string; archived?: boolean; unread?: boolean }
     /** An archive or read change that answered before it finished failed later: undo it in the rows. */
-    'mail.failed': { accountId: string; id: string; action: 'archive' | 'read'; error: string }
+    'mail.failed': { accountId: string; id: string; action: 'archive' | 'read' | 'send'; error: string; outgoing?: Outgoing }
+    /** A mail that was still on its way when mail.send answered has gone out. */
+    'mail.sent': { accountId: string; draft: boolean }
     /** A notification was clicked: open what it points at. */
     'notify.open': { target: NotifyTarget }
     /** A sign-in that the worker finished by itself, or that failed. */

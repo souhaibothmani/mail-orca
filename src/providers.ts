@@ -338,8 +338,9 @@ export function outlook(accountId: string, http: Http): MailApi {
 }
 
 /**
- * Longest wait for one call to Google or Microsoft. Orca gives a panel request 30 s in all, and
- * an action may need a token renewal, the call, and once more after a 401.
+ * Longest wait for one call to Google or Microsoft. A request usually needs a token renewal and
+ * the call (24 s at most); requests that may chain more answer early instead (worker: within,
+ * settle), as Orca ends a panel request after 30 s.
  */
 export const CALL_MS = 12_000
 
