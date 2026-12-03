@@ -4,7 +4,7 @@ import { fail } from './oauth'
 import type { MailFull, MailSummary, Person } from './protocol'
 
 /** Calls the provider with a fresh access token; a 401 refreshes once and tries again. */
-export type Http = <T>(method: string, url: string, body?: unknown, headers?: Record<string, string>) => Promise<T>
+export type Http = <T>(method: string, url: string, body?: unknown, headers?: Record<string, string>, timeoutMs?: number) => Promise<T>
 
 export type Page = { mails: MailSummary[]; next: string | null }
 
@@ -175,8 +175,8 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
         })
       )
       const message = original ? { raw, threadId: original.threadId } : { raw }
-      if (draft) await http('POST', `${GMAIL}/drafts`, { message })
-      else await http('POST', `${GMAIL}/messages/send`, message)
+      if (draft) await http('POST', `${GMAIL}/drafts`, { message }, undefined, SEND_CALL_MS)
+      else await http('POST', `${GMAIL}/messages/send`, message, undefined, SEND_CALL_MS)
     },
     async searchPeople(query) {
       // Gmail's own search, over every folder; then the From, To and Cc of a few hits.
@@ -306,12 +306,12 @@ export function outlook(accountId: string, http: Http): MailApi {
       if (mail.reply) {
         // Graph writes the quoted original itself and keeps the thread; `comment` is the new text.
         const verb = mail.reply.all ? (draft ? 'createReplyAll' : 'replyAll') : draft ? 'createReply' : 'reply'
-        await http('POST', `${msg(mail.reply.mail.id)}/${verb}`, { message, comment: mail.text })
+        await http('POST', `${msg(mail.reply.mail.id)}/${verb}`, { message, comment: mail.text }, undefined, SEND_CALL_MS)
         return
       }
       const full = { ...message, body: { contentType: 'Text', content: mail.text } }
-      if (draft) await http('POST', `${GRAPH}/messages`, full)
-      else await http('POST', `${GRAPH}/sendMail`, { message: full, saveToSentItems: true })
+      if (draft) await http('POST', `${GRAPH}/messages`, full, undefined, SEND_CALL_MS)
+      else await http('POST', `${GRAPH}/sendMail`, { message: full, saveToSentItems: true }, undefined, SEND_CALL_MS)
     },
     async searchPeople(query) {
       // Graph's mail search, one call; a quote would end the search string, so none go in.
@@ -337,8 +337,28 @@ export function outlook(accountId: string, http: Http): MailApi {
   }
 }
 
+/**
+ * Longest wait for one call to Google or Microsoft. A request usually needs a token renewal and
+ * the call (24 s at most); requests that may chain more answer early instead (worker: within,
+ * settle), as Orca ends a panel request after 30 s.
+ */
+export const CALL_MS = 12_000
+
+/**
+ * A send waits longer: cut short, it may still have gone out, and the person would send it twice.
+ * The worker answers the panel at 20 s anyway ("pending") and lets this finish.
+ */
+export const SEND_CALL_MS = 60_000
+
 /** One HTTP call to a provider, with the errors the panel understands. */
-export async function call<T>(token: string, method: string, url: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+export async function call<T>(
+  token: string,
+  method: string,
+  url: string,
+  body?: unknown,
+  headers: Record<string, string> = {},
+  timeoutMs = CALL_MS
+): Promise<T> {
   let response: Response
   try {
     response = await fetch(url, {
@@ -349,7 +369,7 @@ export async function call<T>(token: string, method: string, url: string, body?:
         ...headers
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(20_000)
+      signal: AbortSignal.timeout(timeoutMs)
     })
   } catch (error) {
     throw fail('unavailable', `Cannot reach the mail server: ${(error as Error).message}`)

@@ -946,3 +946,109 @@ test('news after a failed reload still notifies; a copy older than 15 minutes is
   assert.equal(later.host.callsOf('notifications.show').length, 0)
   await later.deactivate()
 })
+
+test('a slow archive answers early and finishes behind; a slow failure is told to the panels', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  main.useTimings({ settle: 50, answer: 25_000, reload: 22_000, send: 20_000, search: 15_000 })
+  const real = globalThis.fetch
+  let fails = false
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (String(input).endsWith('/modify')) {
+      await new Promise((r) => setTimeout(r, 200))
+      if (fails) return new Response('', { status: 500 })
+    }
+    return real(input, init)
+  }) as typeof fetch
+  try {
+    const started = Date.now()
+    assert.deepEqual(await worker.request('mail.archive', { accountId: 'gmail:me@gmail.com', id: 'g2' }), { ok: true })
+    assert.ok(Date.now() - started < 180, 'answered before the server did')
+    await new Promise((r) => setTimeout(r, 300))
+    assert.ok(worker.posts.some((p) => p.event === 'mail.changed' && (p.payload as { id: string }).id === 'g2'), 'done behind')
+    assert.ok(!api.gmail.find((m) => m.id === 'g2')?.labelIds.includes('INBOX'))
+
+    fails = true
+    assert.deepEqual(await worker.request('mail.setRead', { accountId: 'gmail:me@gmail.com', id: 'g1', read: true }), { ok: true })
+    await new Promise((r) => setTimeout(r, 300))
+    const failed = worker.posts.find((p) => p.event === 'mail.failed')?.payload as { id: string; action: string } | undefined
+    assert.deepEqual([failed?.id, failed?.action], ['g1', 'read'])
+
+    // A quick failure still answers as an error, as before.
+    globalThis.fetch = (async () => new Response('', { status: 500 })) as typeof fetch
+    await assert.rejects(worker.request('mail.archive', { accountId: 'gmail:me@gmail.com', id: 'g1' }), /500/)
+  } finally {
+    globalThis.fetch = real
+    main.useTimings(null)
+  }
+  await worker.deactivate()
+})
+
+test('slow server: a send answers "pending" then "sent" (or gives the mail back), an open says try again', async () => {
+  const { worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  main.useTimings({ settle: 50, answer: 50, reload: 50, send: 50, search: 50 })
+  const real = globalThis.fetch
+  let fail = false
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    const u = String(input)
+    if (u.includes('gmail.googleapis.com') && !u.includes('/labels/') && !u.includes('labelIds')) {
+      await new Promise((r) => setTimeout(r, 200))
+      if (fail) return new Response('', { status: 500 })
+    }
+    return real(input, init)
+  }) as typeof fetch
+  try {
+    const sent = await worker.request('mail.send', { accountId: 'gmail:me@gmail.com', to: 'zoe@q.io', cc: '', subject: 's', body: 'b', draft: false }, { panel: 'p1' })
+    assert.equal(sent.pending, true)
+    assert.match(sent.sendId ?? '', /^[0-9a-f]{12}$/)
+    await new Promise((r) => setTimeout(r, 400))
+    const done = worker.posts.find((p) => p.event === 'mail.sent')
+    assert.deepEqual(done?.payload, { accountId: 'gmail:me@gmail.com', draft: false, sendId: sent.sendId })
+    assert.ok(done?.panel, 'only to the panel that sent')
+
+    fail = true
+    const out = { accountId: 'gmail:me@gmail.com', to: 'zoe@q.io', cc: '', subject: 'again', body: 'b', draft: false }
+    const second = await worker.request('mail.send', out, { panel: 'p1' })
+    assert.equal(second.pending, true)
+    await new Promise((r) => setTimeout(r, 400))
+    const failed = worker.posts.find((p) => p.event === 'mail.failed')?.payload as { action: string; outgoing: unknown; sendId: string; maybeSent: boolean }
+    assert.equal(failed.action, 'send')
+    assert.equal(failed.sendId, second.sendId, 'its own sendId')
+    assert.equal(failed.maybeSent, false, 'a 500 answer: not sent')
+    assert.deepEqual(failed.outgoing, out, 'the mail comes back to the panel')
+
+    // The connection breaks: the mail may have gone out, and the answer says so.
+    main.useTimings(null)
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      if (String(input).endsWith('/messages/send')) throw new Error('socket hang up')
+      return real(input, init)
+    }) as typeof fetch
+    await assert.rejects(worker.request('mail.send', out), /^Error: Maybe sent: .*Check Sent before you send it again\.$/)
+    // A failure before the send call (here: the original of a reply cannot be read) is a sure "not sent".
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      if (/\/messages\/g1\?format=full/.test(String(input))) throw new Error('socket hang up')
+      return real(input, init)
+    }) as typeof fetch
+    await assert.rejects(worker.request('mail.send', { ...out, reply: { id: 'g1', all: false } }), (e: unknown) => !/Maybe sent/.test((e as Error).message))
+    main.useTimings({ settle: 50, answer: 50, reload: 50, send: 50, search: 50 })
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      const u = String(input)
+      if (u.includes('gmail.googleapis.com') && !u.includes('/labels/') && !u.includes('labelIds')) await new Promise((r) => setTimeout(r, 200))
+      return real(input, init)
+    }) as typeof fetch
+
+    fail = false
+    await assert.rejects(worker.request('mail.open', { accountId: 'gmail:me@gmail.com', id: 'g1' }), /slow right now/)
+    // A reload that takes too long answers with the copy; the new one follows by inbox.reloaded.
+    const before = worker.posts.filter((p) => p.event === 'inbox.reloaded').length
+    const copy = await worker.request('inbox.load', { fresh: true })
+    assert.ok(copy.boxes.length > 0)
+    await new Promise((r) => setTimeout(r, 600))
+    assert.ok(worker.posts.filter((p) => p.event === 'inbox.reloaded').length > before)
+  } finally {
+    globalThis.fetch = real
+    main.useTimings(null)
+  }
+  await worker.deactivate()
+})

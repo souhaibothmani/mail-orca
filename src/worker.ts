@@ -40,6 +40,26 @@ const NOTIFY_KEY = 'notify'
 const STALE_BASELINE_MS = 15 * 60_000
 /** The worker reloads by itself this often (it keeps running: the plugin has a status bar item). */
 const TICK_MS = 60_000
+/** An archive or read change answers the panel after this long at most (see settle). */
+let SETTLE_MS = 8_000
+/** Tests: short limits, so a slow server needs no real wait. null = the real ones. */
+export function useTimings(t: { settle: number; answer: number; reload: number; send: number; search: number } | null): void {
+  SETTLE_MS = t?.settle ?? 8_000
+  ANSWER_MS = t?.answer ?? 25_000
+  RELOAD_ANSWER_MS = t?.reload ?? 22_000
+  SEND_ANSWER_MS = t?.send ?? 20_000
+  SEARCH_ANSWER_MS = t?.search ?? 15_000
+}
+/** A panel request that reads answers within this, or says the server is slow (Orca ends it at 30 s). */
+let ANSWER_MS = 25_000
+/** A reload the panel waits for: then it gets the copy and the rest by `inbox.reloaded`. */
+let RELOAD_ANSWER_MS = 22_000
+/** A send still on its way after this answers `pending`; `mail.sent` or `mail.failed` follows. */
+let SEND_ANSWER_MS = 20_000
+/** A remote people search answers within this, else with the people already known. */
+let SEARCH_ANSWER_MS = 15_000
+/** A call to Google or Microsoft slower than this is logged, to find slow steps later. */
+const SLOW_MS = 4_000
 const COLORS_KEY = 'colors'
 const tokenKey = (accountId: string) => `token.${accountId}`
 
@@ -305,12 +325,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function apiFor(account: Account): MailApi {
-    const http = async <T>(method: string, url: string, body?: unknown, headers?: Record<string, string>): Promise<T> => {
+    const http = async <T>(method: string, url: string, body?: unknown, headers?: Record<string, string>, timeoutMs?: number): Promise<T> => {
+      const started = Date.now()
       try {
-        return await call<T>(await tokenFor(account), method, url, body, headers)
+        return await call<T>(await tokenFor(account), method, url, body, headers, timeoutMs)
       } catch (e) {
         if ((e as Fail).code !== 'expired') throw e
-        return call<T>(await tokenFor(account, true), method, url, body, headers)
+        return call<T>(await tokenFor(account, true), method, url, body, headers, timeoutMs)
+      } finally {
+        const ms = Date.now() - started
+        // Host and the first two path parts only: no ids, no tokens in the log.
+        // Long segments (ids) become ":id"; no query (search words), no tokens.
+        const path = new URL(url).pathname.replace(/\/[^/]{16,}/g, '/:id')
+        if (ms > SLOW_MS) log(`slow ${method} ${new URL(url).host}${path}: ${ms} ms`)
       }
     }
     const me = { name: account.name, email: account.email }
@@ -428,10 +455,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  orca.panels.handle('applemail.accounts', async () => ({ accounts: await listMailAccounts(runner) }))
+  orca.panels.handle('applemail.accounts', () =>
+    within(
+      listMailAccounts(runner).then((accounts) => ({ accounts })),
+      ANSWER_MS,
+      slowAnswer
+    )
+  )
 
   orca.panels.handle('applemail.add', async ({ name, email }) => {
-    const found = (await listMailAccounts(runner)).find((a) => a.name === name)
+    const found = (await within(listMailAccounts(runner), ANSWER_MS, slowAnswer)).find((a) => a.name === name)
     if (!found) throw fail('conflict', 'Apple Mail has no account with this name any more.')
     if (!found.emails.some((e) => e.toLowerCase() === email.toLowerCase())) throw fail('invalid_params', `${email} is not an address of ${name} in Apple Mail.`)
     const id = `applemail:${email.toLowerCase()}`
@@ -794,12 +827,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     void badge()
   }
 
+  /** A reload the panel waits for, at most RELOAD_ANSWER_MS: then the copy now, the rest by inbox.reloaded. */
+  const reloadWithin = () => within(refreshInbox(), RELOAD_ANSWER_MS, () => inbox ?? { boxes: [], loadedAt: 0 })
+
   orca.panels.handle('inbox.load', async ({ fresh }) => {
     await hydrate()
-    if (fresh || !inbox) return refreshInbox()
+    if (fresh || !inbox) return reloadWithin()
     // A mailbox added or removed since the copy was made: reload now.
     const ids = (await accounts()).map((a) => a.id).sort().join(',')
-    if (ids !== inbox.boxes.map((b) => b.accountId).sort().join(',')) return refreshInbox()
+    if (ids !== inbox.boxes.map((b) => b.accountId).sort().join(',')) return reloadWithin()
     // The clock reloads only some mailboxes: the panel's copy is as old as the last full reload.
     if (Date.now() - (fullAt || inbox.loadedAt) >= CACHE_MS) background()
     return inbox
@@ -836,7 +872,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('mail.open', async ({ accountId, id }) => {
+  orca.panels.handle('mail.open', ({ accountId, id }) => within(openMail(accountId, id), ANSWER_MS, slowAnswer))
+
+  async function openMail(accountId: string, id: string) {
     const api = apiFor(await accountOf(accountId))
     const mail = await onMail(accountId, id, () => api.get(id))
     // Everyone on an opened mail, but not your own mailboxes.
@@ -850,23 +888,79 @@ export default function activate(orca: OrcaWorkerApi): void {
         .catch((e: Error) => log(`mark read failed: ${e.message}`))
     }
     return { mail: { ...mail, unread: false } }
-  })
+  }
+
+  /**
+   * An archive or read change the panel already shows as done. It answers when it is done, or
+   * after SETTLE_MS at most: then it goes on behind, and only a failure is told to the panels
+   * (`mail.failed`), so a slow mail server never runs into Orca's 30 s limit for a request.
+   */
+  async function settle(accountId: string, id: string, action: 'archive' | 'read', work: () => Promise<void>): Promise<{ ok: true }> {
+    const first = await within(work().then(() => 'done' as const), SETTLE_MS, () => 'slow' as const, (e: Error) => {
+      log(`${action} on ${kindOf(accountId)} failed after the answer: ${e.message}`)
+      orca.panels.post('mail.failed', { accountId, id, action, error: e.message })
+    })
+    if (first === 'slow') log(`${action} on ${kindOf(accountId)} still running after ${SETTLE_MS} ms; it goes on behind`)
+    return { ok: true }
+  }
+
+  /**
+   * `work`, or after `ms` the `late` answer, so the panel hears back before Orca's 30 s limit.
+   * Work that ends after that is left to finish; a later failure goes to `lateFailure` (or the log).
+   */
+  async function within<T>(work: Promise<T>, ms: number, late: () => T, lateFailure?: (e: Error) => void): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const out = await Promise.race([
+      work.then(
+        (value) => ({ value }),
+        (error: Error) => ({ error })
+      ),
+      new Promise<null>((r) => (timer = setTimeout(() => r(null), ms)))
+    ])
+    clearTimeout(timer)
+    if (out === null) {
+      work.catch((e: Error) => {
+        try {
+          if (lateFailure) lateFailure(e)
+          else log(`late: ${String(e?.message ?? e)}`)
+        } catch {}
+      })
+      return late()
+    }
+    if ('error' in out) throw out.error
+    return out.value
+  }
+
+  /** The kind of a mailbox for the log, never its address. */
+  const kindOf = (accountId: string) => accountId.split(':')[0]
+
+  const slowAnswer = () => {
+    throw fail('unavailable', 'The mail server is slow right now. Try again in a moment.')
+  }
 
   orca.panels.handle('mail.archive', async ({ accountId, id }) => {
     const api = apiFor(await accountOf(accountId))
-    await onMail(accountId, id, () => api.archive(id))
-    changeMail(accountId, id, { archived: true })
-    return { ok: true as const }
+    return settle(accountId, id, 'archive', async () => {
+      await onMail(accountId, id, () => api.archive(id))
+      changeMail(accountId, id, { archived: true })
+    })
   })
 
   orca.panels.handle('mail.setRead', async ({ accountId, id, read }) => {
     const api = apiFor(await accountOf(accountId))
-    await onMail(accountId, id, () => api.setRead(id, read))
-    changeMail(accountId, id, { unread: !read })
-    return { ok: true as const }
+    return settle(accountId, id, 'read', async () => {
+      await onMail(accountId, id, () => api.setRead(id, read))
+      changeMail(accountId, id, { unread: !read })
+    })
   })
 
-  orca.panels.handle('mail.send', async (out: Outgoing) => {
+  /**
+   * A failed send whose mail may still have gone out: the connection broke or timed out after the
+   * request left. The panel asks before sending it again.
+   */
+  const unclear = (e: Fail) => e.code === 'unavailable'
+
+  orca.panels.handle('mail.send', async (out: Outgoing, context) => {
     const account = await accountOf(out.accountId)
     const to = splitRecipients(out.to)
     const cc = splitRecipients(out.cc)
@@ -874,10 +968,41 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (bad.length) throw fail('invalid_params', `Not an email address: ${bad.join(', ')}`)
     if (!out.draft && to.people.length === 0 && cc.people.length === 0) throw fail('invalid_params', 'Add at least one recipient.')
     const api = apiFor(account)
-    const reply = out.reply ? { mail: await api.get(out.reply.id), all: out.reply.all } : undefined
-    await api.send({ to: to.people, cc: cc.people, subject: out.subject, text: out.body, reply }, out.draft)
-    // People you write to are the best suggestions next time.
-    learn([...to.people, ...cc.people], 3)
+    const sendId = randomBytes(6).toString('hex')
+    // The answer and its follow-up go to the panel that sent, not to every open panel.
+    const panel = { panel: context.panel.id }
+    // Set just before the send call: a failure before it (token, the original's read) is a sure "not sent".
+    let posted = false
+    const maybeSent = (e: Fail) => posted && unclear(e)
+    const work = (async () => {
+      const reply = out.reply ? { mail: await api.get(out.reply.id), all: out.reply.all } : undefined
+      posted = true
+      await api.send({ to: to.people, cc: cc.people, subject: out.subject, text: out.body, reply }, out.draft)
+      // People you write to are the best suggestions next time.
+      learn([...to.people, ...cc.people], 3)
+      return false
+    })()
+    let pending: boolean
+    try {
+      // Never an error while it may still go out: the panel would invite a second send.
+      pending = await within(work, SEND_ANSWER_MS, () => true, (e: Fail) => {
+        log(`send on ${kindOf(out.accountId)} failed after the answer: ${e.message}`)
+        orca.panels.post('mail.failed', { accountId: out.accountId, id: out.reply?.id ?? '', action: 'send', error: e.message, outgoing: out, sendId, maybeSent: maybeSent(e) }, panel)
+      })
+    } catch (e) {
+      if (maybeSent(e as Fail))
+        throw fail(
+          'unavailable',
+          out.draft
+            ? `Maybe saved: ${(e as Error).message} Check Drafts before you save it again.`
+            : `Maybe sent: ${(e as Error).message} Check Sent before you send it again.`
+        )
+      throw e
+    }
+    if (pending) {
+      work.then(() => orca.panels.post('mail.sent', { accountId: out.accountId, draft: out.draft, sendId }, panel)).catch(() => undefined)
+      return { ok: true as const, pending: true, sendId }
+    }
     return { ok: true as const }
   })
 
@@ -895,7 +1020,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         // A search hit is found, not seen: only the people who match what is typed are kept, at
         // weight 0, so lists and newsletters on those mails do not crowd the suggestions.
         const mine = new Set((await accounts()).map((a) => a.email.toLowerCase()))
-        const found = (await apiFor(account).searchPeople(q)).filter((p) => !mine.has(p.email.toLowerCase()) && score(p, q) > 0)
+        // A slow search gives the people already known now; it is not kept, so the next ask retries.
+        const raw = await within(apiFor(account).searchPeople(q), SEARCH_ANSWER_MS, () => null)
+        if (raw === null) return { people: suggest(index, q, 8, exclude) }
+        const found = raw.filter((p) => !mine.has(p.email.toLowerCase()) && score(p, q) > 0)
         hit = { at: Date.now(), people: found }
         searched.set(key, hit)
         if (searched.size > 200) searched.delete(searched.keys().next().value as string)
@@ -981,14 +1109,21 @@ export default function activate(orca: OrcaWorkerApi): void {
       images.set(key, pending)
       pending.catch(() => images.delete(key))
     }
-    return { data: await pending.catch(() => null) }
+    // Too slow (a hop chain, a big mail): no image now; the fetch may still land in the cache.
+    return { data: await within(pending, ANSWER_MS, () => null).catch(() => null) }
   })
 
   /** What a reply starts with: who it goes to and its subject. The panel fills its fields with it. */
-  orca.panels.handle('mail.replyTo', async ({ accountId, id, all }) => {
-    const account = await accountOf(accountId)
-    const mail = await onMail(accountId, id, () => apiFor(account).get(id))
-    const { to, cc } = replyRecipients(mail, account.email, all)
-    return { to: to.map(formatPerson).join(', '), cc: cc.map(formatPerson).join(', '), subject: replySubject(mail.subject) }
-  })
+  orca.panels.handle('mail.replyTo', ({ accountId, id, all }) =>
+    within(
+      (async () => {
+        const account = await accountOf(accountId)
+        const mail = await onMail(accountId, id, () => apiFor(account).get(id))
+        const { to, cc } = replyRecipients(mail, account.email, all)
+        return { to: to.map(formatPerson).join(', '), cc: cc.map(formatPerson).join(', '), subject: replySubject(mail.subject) }
+      })(),
+      ANSWER_MS,
+      slowAnswer
+    )
+  )
 }

@@ -7,9 +7,13 @@ import type { MailApi } from './providers'
 import type { MailFull, MailSummary, Person } from './protocol'
 
 /** Runs one JXA script with a JSON input and answers its JSON output. Swapped in tests. */
-export type Runner = (script: string, input: unknown) => Promise<unknown>
+export type Runner = (script: string, input: unknown, timeoutMs?: number) => Promise<unknown>
 
 const PAGE_SIZE = 25
+/** One script may take this long (a big Inbox); the worker answers the panel earlier anyway. */
+const READ_MS = 45_000
+/** Sending waits longer: stopped early, Mail may still send it and the person would send twice. */
+const SEND_MS = 60_000
 
 /** Shared by every script: the account by its name in Mail, and its Inbox and Archive. */
 const COMMON = `
@@ -151,12 +155,12 @@ export function explain(error: Error & { code?: string }): Error {
  */
 export function osascriptRunner(log: (m: string) => void): Runner {
   let queue: Promise<unknown> = Promise.resolve()
-  return (script, input) => {
+  return (script, input, timeoutMs = READ_MS) => {
     const run = queue.then(async () => {
       if (process.platform !== 'darwin') throw Object.assign(new Error('Apple Mail works only when Orca runs on a Mac.'), { code: 'not_mac' })
       const { execFile } = await import('node:child_process')
       return new Promise<unknown>((resolve, reject) => {
-        execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, JSON.stringify(input)], { timeout: 60_000, maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
+        execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script, JSON.stringify(input)], { timeout: timeoutMs, maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
           if (err) {
             // err.message holds the whole command line, script included: never show it.
             const why = err.killed || err.signal ? 'timed out' : /maxBuffer/i.test(err.message) ? 'TOO_BIG' : String(stderr || 'osascript failed')
@@ -202,9 +206,9 @@ export function appleMail(accountId: string, account: string, me: Person, runner
   let lastUnread: number | null = null
   /** The list call on its way: the unread count it brings is ready only when it ends. */
   let listing: Promise<unknown> | null = null
-  const call = async <T>(script: string, input: object): Promise<T> => {
+  const call = async <T>(script: string, input: object, timeoutMs?: number): Promise<T> => {
     try {
-      return (await runner(script, { account, ...input })) as T
+      return (await runner(script, { account, ...input }, timeoutMs)) as T
     } catch (e) {
       throw explain(e as Error)
     }
@@ -283,7 +287,7 @@ export function appleMail(accountId: string, account: string, me: Person, runner
         draft,
         replyId: mail.reply?.mail.id ?? null,
         all: mail.reply?.all ?? false
-      })
+      }, SEND_MS)
     },
     // Mail's own search over AppleScript is slow; the people already seen are enough here.
     searchPeople: async () => [],

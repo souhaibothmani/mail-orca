@@ -118,7 +118,8 @@ async function tokenCall(provider: OAuthProvider, app: OAuthApp, body: Record<st
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form,
-      signal: AbortSignal.timeout(20_000)
+      // Short: a renewal happens inside a panel request, which Orca ends after 30 s.
+      signal: AbortSignal.timeout(12_000)
     })
   } catch (error) {
     throw fail('unavailable', `Cannot reach the sign-in server: ${(error as Error).message}`)
