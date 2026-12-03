@@ -115,8 +115,10 @@ const S = {
   appRemoveArmed: null,
   /** Apple Mail's accounts, once asked: null = not asked; { loading } while asking. */
   apple: null,
-  /** A composer whose send is still on its way (it comes back if the send fails). */
-  outgoing: null,
+  /** Composers whose send is still on its way, by sendId: one comes back if its send fails. */
+  sends: {},
+  /** Composers that came back while another one was open: they open when it closes. */
+  returned: [],
   /** The mailbox whose colour palette is open. */
   colorMenu: null,
   /** Suggestions under To or Cc: { key, items, index } */
@@ -186,7 +188,8 @@ async function loadState() {
 
 async function load(fresh = false, quiet = false) {
   const answer = await run(() => request('inbox.load', { fresh }), quiet)
-  if (answer) S.data = answer
+  // loadedAt 0: the worker had nothing yet and is still loading; keep the skeleton, not "Inbox zero".
+  if (answer && !(answer.loadedAt === 0 && !answer.boxes.length)) S.data = answer
   render()
 }
 
@@ -296,12 +299,17 @@ async function send(draft) {
     const input = { accountId: c.accountId, to: c.to, cc: c.cc, subject: c.subject, body: c.body, draft }
     if (c.reply) input.reply = { id: c.reply.id, all: c.reply.all }
     const ok = await run(() => request('mail.send', input))
-    if (!ok) return
+    if (!ok) {
+      // The connection broke after the mail left: it may be out. The next send asks to be sure.
+      if (lastCode === 'unavailable' && /^Maybe sent/.test(S.error || '')) c.maybeSent = true
+      return
+    }
     const back = c.from === 'mail' && S.mail ? 'mail' : 'inbox'
     // Still on its way: the composer is kept aside and comes back if it fails (mail.failed).
-    if (ok.pending) S.outgoing = { ...c, sending: false }
+    if (ok.pending && ok.sendId) S.sends[ok.sendId] = { ...c, sending: false }
     S.compose = null
     go(back)
+    openReturned()
     notify(ok.pending ? (draft ? 'Saving the draft…' : 'Sending…') : draft ? 'Draft saved in Drafts' : 'Sent')
   } finally {
     if (S.compose) S.compose.sending = false
@@ -995,6 +1003,7 @@ function composeScreen() {
     const back = c.from === 'mail' && S.mail ? 'mail' : 'inbox'
     S.compose = null
     go(back)
+    openReturned()
   }
   const fromRow = c.reply
     ? h(
@@ -1046,8 +1055,13 @@ function composeScreen() {
       h('div', { class: 'spacer' }),
       h(
         'button',
-        { class: 'btn primary', disabled: c.sending, title: 'Send (Ctrl/Cmd+Enter)', onclick: () => send(false) },
-        c.sending ? 'Working…' : 'Send'
+        {
+          class: 'btn primary',
+          disabled: c.sending,
+          title: c.maybeSent ? 'It may already be sent: check Sent first' : 'Send (Ctrl/Cmd+Enter)',
+          onclick: () => send(false)
+        },
+        c.sending ? 'Working…' : c.maybeSent ? 'Send anyway' : 'Send'
       )
     ]
   )
@@ -1337,23 +1351,32 @@ orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
 })
 orca.plugin.on('mail.changed', (change) => applyChange(change))
 // An archive or read change that answered early failed later: say so, and take the worker's rows.
-orca.plugin.on('mail.failed', ({ action, error }) => {
+/** A composer that came back while another was open: it opens when that one closes. */
+function openReturned() {
+  if (S.compose || !S.returned.length) return
+  S.compose = S.returned.shift()
+  go('compose')
+}
+
+orca.plugin.on('mail.failed', ({ action, error, sendId, maybeSent, outgoing }) => {
   if (action === 'send') {
-    // The mail did not go out: the composer comes back as it was, unless another one is open.
-    S.error = `Not sent: ${error}`
-    if (S.outgoing && !S.compose) {
-      S.compose = S.outgoing
-      go('compose')
+    // That very mail comes back, marked when it may have gone out anyway (then: "Send anyway").
+    const kept = (sendId && S.sends[sendId]) || (outgoing ? { ...outgoing, reply: null, from: 'inbox', sending: false } : null)
+    if (sendId) delete S.sends[sendId]
+    S.error = maybeSent ? `Maybe sent: ${error} Check Sent before you send it again.` : `Not sent: ${error}`
+    if (kept) {
+      kept.maybeSent = !!maybeSent
+      S.returned.push(kept)
+      openReturned()
     }
-    S.outgoing = null
     render()
     return
   }
   S.error = `${action === 'archive' ? 'Not archived' : 'Read state not saved'}: ${error}`
   void load(false, true)
 })
-orca.plugin.on('mail.sent', ({ draft }) => {
-  S.outgoing = null
+orca.plugin.on('mail.sent', ({ draft, sendId }) => {
+  delete S.sends[sendId]
   notify(draft ? 'Draft saved in Drafts' : 'Sent')
 })
 /**

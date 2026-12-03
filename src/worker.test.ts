@@ -999,18 +999,38 @@ test('slow server: a send answers "pending" then "sent" (or gives the mail back)
     return real(input, init)
   }) as typeof fetch
   try {
-    const sent = await worker.request('mail.send', { accountId: 'gmail:me@gmail.com', to: 'zoe@q.io', cc: '', subject: 's', body: 'b', draft: false })
-    assert.deepEqual(sent, { ok: true, pending: true })
+    const sent = await worker.request('mail.send', { accountId: 'gmail:me@gmail.com', to: 'zoe@q.io', cc: '', subject: 's', body: 'b', draft: false }, { panel: 'p1' })
+    assert.equal(sent.pending, true)
+    assert.match(sent.sendId ?? '', /^[0-9a-f]{12}$/)
     await new Promise((r) => setTimeout(r, 400))
-    assert.deepEqual(worker.posts.find((p) => p.event === 'mail.sent')?.payload, { accountId: 'gmail:me@gmail.com', draft: false })
+    const done = worker.posts.find((p) => p.event === 'mail.sent')
+    assert.deepEqual(done?.payload, { accountId: 'gmail:me@gmail.com', draft: false, sendId: sent.sendId })
+    assert.ok(done?.panel, 'only to the panel that sent')
 
     fail = true
     const out = { accountId: 'gmail:me@gmail.com', to: 'zoe@q.io', cc: '', subject: 'again', body: 'b', draft: false }
-    assert.deepEqual(await worker.request('mail.send', out), { ok: true, pending: true })
+    const second = await worker.request('mail.send', out, { panel: 'p1' })
+    assert.equal(second.pending, true)
     await new Promise((r) => setTimeout(r, 400))
-    const failed = worker.posts.find((p) => p.event === 'mail.failed')?.payload as { action: string; outgoing: unknown }
+    const failed = worker.posts.find((p) => p.event === 'mail.failed')?.payload as { action: string; outgoing: unknown; sendId: string; maybeSent: boolean }
     assert.equal(failed.action, 'send')
+    assert.equal(failed.sendId, second.sendId, 'its own sendId')
+    assert.equal(failed.maybeSent, false, 'a 500 answer: not sent')
     assert.deepEqual(failed.outgoing, out, 'the mail comes back to the panel')
+
+    // The connection breaks: the mail may have gone out, and the answer says so.
+    main.useTimings(null)
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      if (String(input).endsWith('/messages/send')) throw new Error('socket hang up')
+      return real(input, init)
+    }) as typeof fetch
+    await assert.rejects(worker.request('mail.send', out), /^Error: Maybe sent: .*Check Sent before you send it again\.$/)
+    main.useTimings({ settle: 50, answer: 50, reload: 50, send: 50, search: 50 })
+    globalThis.fetch = (async (input: string, init?: RequestInit) => {
+      const u = String(input)
+      if (u.includes('gmail.googleapis.com') && !u.includes('/labels/') && !u.includes('labelIds')) await new Promise((r) => setTimeout(r, 200))
+      return real(input, init)
+    }) as typeof fetch
 
     fail = false
     await assert.rejects(worker.request('mail.open', { accountId: 'gmail:me@gmail.com', id: 'g1' }), /slow right now/)

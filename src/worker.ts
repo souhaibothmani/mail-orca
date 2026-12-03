@@ -325,13 +325,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function apiFor(account: Account): MailApi {
-    const http = async <T>(method: string, url: string, body?: unknown, headers?: Record<string, string>): Promise<T> => {
+    const http = async <T>(method: string, url: string, body?: unknown, headers?: Record<string, string>, timeoutMs?: number): Promise<T> => {
       const started = Date.now()
       try {
-        return await call<T>(await tokenFor(account), method, url, body, headers)
+        return await call<T>(await tokenFor(account), method, url, body, headers, timeoutMs)
       } catch (e) {
         if ((e as Fail).code !== 'expired') throw e
-        return call<T>(await tokenFor(account, true), method, url, body, headers)
+        return call<T>(await tokenFor(account, true), method, url, body, headers, timeoutMs)
       } finally {
         const ms = Date.now() - started
         // Host and the first two path parts only: no ids, no tokens in the log.
@@ -948,7 +948,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   })
 
-  orca.panels.handle('mail.send', async (out: Outgoing) => {
+  /**
+   * A failed send whose mail may still have gone out: the connection broke or timed out after the
+   * request left. The panel asks before sending it again.
+   */
+  const maybeSent = (e: Fail) => e.code === 'unavailable'
+
+  orca.panels.handle('mail.send', async (out: Outgoing, context) => {
     const account = await accountOf(out.accountId)
     const to = splitRecipients(out.to)
     const cc = splitRecipients(out.cc)
@@ -956,6 +962,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (bad.length) throw fail('invalid_params', `Not an email address: ${bad.join(', ')}`)
     if (!out.draft && to.people.length === 0 && cc.people.length === 0) throw fail('invalid_params', 'Add at least one recipient.')
     const api = apiFor(account)
+    const sendId = randomBytes(6).toString('hex')
+    // The answer and its follow-up go to the panel that sent, not to every open panel.
+    const panel = { panel: context.panel.id }
     const work = (async () => {
       const reply = out.reply ? { mail: await api.get(out.reply.id), all: out.reply.all } : undefined
       await api.send({ to: to.people, cc: cc.people, subject: out.subject, text: out.body, reply }, out.draft)
@@ -963,14 +972,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       learn([...to.people, ...cc.people], 3)
       return false
     })()
-    // Never answered with an error while it may still go out: the panel would invite a second send.
-    const pending = await within(work, SEND_ANSWER_MS, () => true, (e: Error) => {
-      log(`send on ${kindOf(out.accountId)} failed after the answer: ${e.message}`)
-      orca.panels.post('mail.failed', { accountId: out.accountId, id: out.reply?.id ?? '', action: 'send', error: e.message, outgoing: out })
-    })
+    let pending: boolean
+    try {
+      // Never an error while it may still go out: the panel would invite a second send.
+      pending = await within(work, SEND_ANSWER_MS, () => true, (e: Fail) => {
+        log(`send on ${kindOf(out.accountId)} failed after the answer: ${e.message}`)
+        orca.panels.post('mail.failed', { accountId: out.accountId, id: out.reply?.id ?? '', action: 'send', error: e.message, outgoing: out, sendId, maybeSent: maybeSent(e) }, panel)
+      })
+    } catch (e) {
+      if (maybeSent(e as Fail)) throw fail('unavailable', `Maybe sent: ${(e as Error).message} Check Sent before you send it again.`)
+      throw e
+    }
     if (pending) {
-      work.then(() => orca.panels.post('mail.sent', { accountId: out.accountId, draft: out.draft })).catch(() => undefined)
-      return { ok: true as const, pending: true }
+      work.then(() => orca.panels.post('mail.sent', { accountId: out.accountId, draft: out.draft, sendId }, panel)).catch(() => undefined)
+      return { ok: true as const, pending: true, sendId }
     }
     return { ok: true as const }
   })
