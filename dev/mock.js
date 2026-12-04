@@ -66,7 +66,12 @@ const answers = {
   'mail.setRead': () => ({ ok: true }),
   'mail.replyTo': (r) => ({ to: 'Nora Vale <nora@acme.test>', cc: '', subject: 'Re: Q1 plan: numbers for Thursday' }),
   'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
-  'app.save': (p) => { window.__appSaved = p; return state },
+  'app.save': (p) => {
+    window.__appSaved = p
+    if (!p.id) state.apps.push({ id: `${p.provider}-new`, provider: p.provider, label: p.label, clientId: p.clientId, hasSecret: p.provider === 'outlook' || !!p.clientSecret, ...(p.region ? { region: p.region } : {}) })
+    return { ...state, apps: [...state.apps] }
+  },
+  'clipboard.copy': (p) => { window.__copied = p.text; return { ok: true } },
   'app.remove': () => state,
   // The mailboxes' own search: here, one older mail that is not in the loaded rows.
   'mail.search': async (r) => {

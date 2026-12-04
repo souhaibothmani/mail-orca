@@ -102,3 +102,16 @@ declare module 'node:child_process' {
 declare module 'node:os' {
   export function tmpdir(): string
 }
+
+declare module 'node:child_process' {
+  export function spawn(
+    file: string,
+    args: string[],
+    options: { stdio: ['pipe', 'ignore', 'ignore'] }
+  ): {
+    stdin: { end(data: string): void; on(event: 'error', listener: (error: Error) => void): void } | null
+    on(event: 'error', listener: (error: Error) => void): void
+    on(event: 'close', listener: (code: number | null) => void): void
+    kill(): void
+  }
+}

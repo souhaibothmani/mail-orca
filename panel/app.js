@@ -3,6 +3,7 @@
 // Screens: Inbox (all mailboxes, or one) -> Mail -> Compose; Mailboxes for setup and sign-in.
 import { openLink } from './links.js'
 import { mailBody } from './mailbody.js'
+import { APPLE_STEPS, APPLE_STEPS_ANY, KINDS, ZOHO_REGIONS, claudePrompt, steps, zohoConsole } from './setup.js'
 import {
   ALL,
   matchesQuery,
@@ -123,6 +124,13 @@ const S = {
   appRemoveArmed: null,
   /** Apple Mail's accounts, once asked: null = not asked; { loading } while asking. */
   apple: null,
+  /** "Add a mailbox": the kind picked (gmail, outlook, zoho, applemail), and for Outlook the route (apple, app). */
+  addKind: null,
+  addRoute: 'apple',
+  /** Its login app form (apart from `appForm`, the Edit of an existing app). */
+  guideForm: null,
+  /** Which of its <details> are open: a render rebuilds them. */
+  guideOpen: { prompt: false, hand: false },
   /** The search over the mailboxes: { q, remote, loading, failed } while open, else null. */
   search: null,
   /** Composers whose send is still on its way, by sendId: one comes back if its send fails. */
@@ -453,25 +461,31 @@ async function removeAccount(id) {
   render()
 }
 
-async function saveApp() {
-  const f = S.appForm
+async function saveApp(f) {
   // Enter in a field while a save is on its way does nothing (the button is off too).
   if (!f || busy()) return
   const input = { provider: f.provider, label: f.label, clientId: f.locked ? '' : f.clientId }
   if (f.id) input.id = f.id
   if (f.provider !== 'outlook' && f.clientSecret) input.clientSecret = f.clientSecret
   if (f.provider === 'zoho') input.region = f.region
+  const before = new Set((S.state?.apps ?? []).map((a) => a.id))
   const answer = await run(() => request('app.save', input))
   if (!answer) return
   S.state = answer
-  S.appForm = null
+  if (f.guided) S.guideForm = null
+  else S.appForm = null
   notify(f.id ? 'Login app saved' : 'Login app added')
+  // From "Add a mailbox": the sign-in follows at once.
+  const made = f.guided ? answer.apps.find((a) => !before.has(a.id)) : null
+  if (made) await startSignIn(made)
 }
 
 async function removeApp(id) {
   const answer = await run(() => request('app.remove', { appId: id }))
   S.appRemoveArmed = null
   if (answer) S.state = answer
+  // The last app of the kind being added: its setup opens again.
+  if (answer && S.addKind && S.addKind !== 'applemail' && !answer.apps.some((a) => a.provider === S.addKind) && !S.guideForm) S.guideForm = guidedForm(S.addKind)
   render()
 }
 
@@ -496,17 +510,11 @@ function appleSection() {
   const have = new Set(accounts().map((a) => a.id))
   const ap = S.apple
   return [
-    h('h2', { class: 'sec' }, 'Apple Mail on this Mac'),
-    h(
-      'p',
-      { class: 'hint' },
-      'For a mailbox already in Apple Mail (Outlook.com included): no login app needed. Mail keeps the sign-in; Orca asks once to control it.'
-    ),
     !ap
       ? h(
           'div',
           { class: 'row-btns' },
-          h('button', { class: 'btn ghost', disabled: busy(), onclick: listAppleMail }, 'Add from Apple Mail')
+          h('button', { class: 'btn primary', disabled: busy(), onclick: listAppleMail }, 'Look in Apple Mail')
         )
       : ap.loading
         ? h('div', { class: 'hint' }, 'Asking Apple Mail…')
@@ -542,18 +550,47 @@ function appleSection() {
 
 const newAppForm = (provider = 'gmail') => ({ provider, label: '', clientId: '', clientSecret: '', region: 'zoho.eu' })
 
-/** Zoho's data centres: the app is made in the API console of one of them. */
-const ZOHO_REGIONS = [
-  ['zoho.eu', 'Europe (api-console.zoho.eu)'],
-  ['zoho.com', 'United States (api-console.zoho.com)'],
-  ['zoho.in', 'India (api-console.zoho.in)'],
-  ['zoho.com.au', 'Australia (api-console.zoho.com.au)'],
-  ['zoho.jp', 'Japan (api-console.zoho.jp)'],
-  ['zohocloud.ca', 'Canada (api-console.zohocloud.ca)'],
-  ['zoho.sa', 'Saudi Arabia (api-console.zoho.sa)'],
-  ['zoho.uk', 'United Kingdom (api-console.zoho.uk)'],
-  ['zoho.com.cn', 'China (api-console.zoho.com.cn)']
-]
+/** Apple Mail can be driven only when Orca runs on a Mac. */
+const onMac = /Mac/.test(navigator.userAgent)
+
+/** A free default name: "Gmail", then "Gmail 2", so two sign-in buttons never read the same. */
+function defaultLabel(provider) {
+  const base = provider === 'gmail' ? 'Gmail' : provider === 'zoho' ? 'Zoho' : 'Outlook'
+  const used = new Set((S.state?.apps ?? []).map((a) => a.label))
+  let label = base
+  for (let n = 2; used.has(label); n++) label = `${base} ${n}`
+  return label
+}
+
+/** A form inside "Add a mailbox": its kind is fixed, and saving it signs in at once. */
+const guidedForm = (provider) => ({ ...newAppForm(provider), guided: true, label: defaultLabel(provider) })
+
+function pickKind(kind) {
+  S.addKind = S.addKind === kind ? null : kind
+  // The setup opens by itself only when there is no login app of this kind yet.
+  const has = (S.state?.apps ?? []).some((a) => a.provider === kind)
+  S.guideForm = S.addKind && kind !== 'applemail' && !has ? guidedForm(kind) : null
+  S.guideOpen = { prompt: false, hand: false }
+  if (kind === 'outlook') S.addRoute = has || !onMac ? 'app' : 'apple'
+  render()
+}
+
+/** Copies through the frame's clipboard, else through the worker (the frame may not have one). */
+async function copyText(text, done) {
+  let ok = false
+  try {
+    await navigator.clipboard.writeText(text)
+    ok = true
+  } catch {
+    ok = !!(await run(() => request('clipboard.copy', { text })))
+  }
+  if (ok) notify(done)
+  else {
+    S.error = 'Copy did not work here. Select the prompt below and copy it by hand.'
+    S.guideOpen.prompt = true
+    render()
+  }
+}
 
 // ---------- the mail body (see mailbody.js) ----------
 
@@ -1343,9 +1380,10 @@ const appName = (a) => `${kindName(a.provider)} · ${a.label}`
 /** The start of a client ID, enough to tell two apps apart (Google ids all end the same way). */
 const idTail = (id) => (id.length > 20 ? `${id.slice(0, 20)}…` : id)
 
-function appForm() {
-  const f = S.appForm
+function appForm(f) {
   const editing = !!f.id
+  // Two forms can show at once (a new app above, an Edit below): their fields must not mix.
+  const pre = f.guided ? 'guide' : 'app'
   const input = (label, key, opts = {}) =>
     h(
       'label',
@@ -1353,20 +1391,20 @@ function appForm() {
       h('span', { class: 'k wide' }, label),
       h('input', {
         class: 'c-input',
-        key: `app-${key}`,
+        key: `${pre}-${key}`,
         keep: true,
         type: opts.secret ? 'password' : 'text',
         value: f[key],
         placeholder: opts.placeholder,
         oninput: (e) => (f[key] = e.target.value),
-        onkeydown: (e) => e.key === 'Enter' && saveApp()
+        onkeydown: (e) => e.key === 'Enter' && saveApp(f)
       })
     )
   return h(
     'div',
     { class: 'flow' },
-    h('b', {}, editing ? `Edit ${f.saved}` : 'New login app'),
-    editing
+    h('b', {}, editing ? `Edit ${f.saved}` : f.guided ? 'Your login app' : 'New login app'),
+    editing || f.guided
       ? null
       : h(
           'div',
@@ -1385,7 +1423,7 @@ function appForm() {
           )
         ),
     input('Name', 'label', { placeholder: f.provider === 'gmail' ? 'e.g. Personal, Acme Workspace' : f.provider === 'zoho' ? 'e.g. Zoho' : 'e.g. Outlook' }),
-    f.provider === 'zoho'
+    f.provider === 'zoho' && !f.guided
       ? h(
           'label',
           { class: 'c-row' },
@@ -1393,7 +1431,7 @@ function appForm() {
           h(
             'select',
             { class: 'c-input', key: 'app-region', onchange: (e) => (f.region = e.target.value) },
-            ZOHO_REGIONS.map(([value, label]) => h('option', { value, selected: f.region === value }, label))
+            ZOHO_REGIONS.map(([value, label]) => h('option', { value, selected: f.region === value }, `${label} (${value})`))
           )
         )
       : null,
@@ -1403,16 +1441,12 @@ function appForm() {
       ? input('Client secret', 'clientSecret', { secret: true, placeholder: editing ? 'leave empty to keep' : '' })
       : null,
     f.locked ? h('p', { class: 'hint' }, 'Its mailboxes are tied to this client ID. To use another one, remove them first.') : null,
-    f.provider === 'zoho'
-      ? h('p', { class: 'hint' }, 'In the Zoho API console: a "Server-based Application" with the redirect URI http://localhost:47913/ exactly.')
-      : null,
-    h('p', { class: 'hint' }, 'The README of the plugin has the steps. The secret goes to the keychain; the panel never shows it again.'),
+    h('p', { class: 'hint' }, 'The secret goes to the keychain; the panel never shows it again.'),
     h(
       'div',
       { class: 'row-btns' },
-      h('button', { class: 'btn primary', disabled: busy(), onclick: saveApp }, editing ? 'Save' : 'Add login app'),
-      // With no login app yet the form is all there is: no Cancel.
-      (S.state?.apps ?? []).length ? h('button', { class: 'btn ghost', onclick: () => ((S.appForm = null), render()) }, 'Cancel') : null
+      h('button', { class: 'btn primary', disabled: busy(), onclick: () => saveApp(f) }, editing ? 'Save' : f.guided ? 'Save and sign in' : 'Add login app'),
+      h('button', { class: 'btn ghost', onclick: () => (f.guided ? (S.guideForm = null) : (S.appForm = null), render()) }, 'Cancel')
     )
   )
 }
@@ -1472,6 +1506,150 @@ function appRow(a) {
       h('button', { class: 'btn ghost', onclick: () => ((S.appRemoveArmed = a.id), render()) }, 'Remove')
     )
   )
+}
+
+/** The setup of one kind: a prompt for Claude in Chrome, the steps by hand, and the form. */
+function setupPart(kind) {
+  const f = S.guideForm && S.guideForm.provider === kind ? S.guideForm : null
+  if (!f)
+    return h(
+      'div',
+      { class: 'row-btns' },
+      h('button', { class: 'btn ghost', onclick: () => ((S.guideForm = guidedForm(kind)), render()) }, '+ Make a new login app')
+    )
+  const region = f.region
+  const prompt = claudePrompt(kind, region)
+  const consoleUrl = kind === 'gmail' ? 'https://console.cloud.google.com/' : kind === 'outlook' ? 'https://entra.microsoft.com/' : `${zohoConsole(region)}/`
+  const gives = kind === 'outlook' ? 'the client ID' : 'the client ID and secret'
+  return h(
+    'div',
+    { class: 'guide' },
+    kind === 'zoho'
+      ? [
+          h(
+            'label',
+            { class: 'c-row' },
+            h('span', { class: 'k wide' }, 'Region'),
+            h(
+              'select',
+              { class: 'c-input', key: 'guide-region', onchange: (e) => ((f.region = e.target.value), render()) },
+              ZOHO_REGIONS.map(([value, label]) => h('option', { value, selected: region === value }, `${label} (${value})`))
+            )
+          ),
+          h('p', { class: 'hint' }, 'Where your Zoho account lives. Open Zoho Mail: the address tells (mail.zoho.eu = Europe, mail.zoho.com = United States).')
+        ]
+      : null,
+    h('h3', { class: 'step-h' }, '1. Make a login app'),
+    h(
+      'div',
+      { class: 'claude' },
+      h('b', {}, 'Let Claude do it'),
+      h(
+        'p',
+        {},
+        `Open the console in Chrome, open Claude in Chrome (the browser extension), paste this prompt. Claude makes the app and gives you ${gives}.`
+      ),
+      h(
+        'div',
+        { class: 'row-btns' },
+        h('button', { class: 'btn primary', onclick: () => copyText(prompt, 'Prompt copied: paste it into Claude in Chrome') }, 'Copy the prompt'),
+        h('button', { class: 'btn ghost', onclick: () => void orca.shell?.openExternal(consoleUrl) }, 'Open the console')
+      ),
+      h(
+        'details',
+        { open: S.guideOpen.prompt, ontoggle: (e) => (S.guideOpen.prompt = e.target.open) },
+        h('summary', {}, 'Show the prompt'),
+        h('pre', { class: 'prompt' }, prompt)
+      )
+    ),
+    h(
+      'details',
+      { class: 'by-hand', open: S.guideOpen.hand, ontoggle: (e) => (S.guideOpen.hand = e.target.open) },
+      h('summary', {}, 'Or do it by hand'), h('ol', { class: 'steps' }, steps(kind, region).map((t) => h('li', {}, t)))),
+    h('h3', { class: 'step-h' }, `2. Paste ${gives}, then sign in`),
+    kind === 'gmail'
+      ? h('p', { class: 'hint' }, 'At sign-in Google says the app is not verified (it is your own app): Advanced → Go to Orca Mail.')
+      : null,
+    appForm(f)
+  )
+}
+
+/** "Add a mailbox": pick Gmail, Outlook or Zoho; then exactly what that one needs. */
+function addSection() {
+  const kind = S.addKind
+  const mine = kind ? (S.state?.apps ?? []).filter((a) => a.provider === kind) : []
+  const signIns = mine.length
+    ? h(
+        'div',
+        { class: 'have' },
+        h('p', { class: 'hint' }, 'Sign in with a login app you already have (one app serves many mailboxes):'),
+        h(
+          'div',
+          { class: 'row-btns' },
+          mine.map((a) => h('button', { class: 'btn primary', disabled: busy() || !a.hasSecret, onclick: () => startSignIn(a) }, `Sign in with “${a.label}”`))
+        ),
+        mine.some((a) => !a.hasSecret) ? h('p', { class: 'hint' }, 'An app with its client secret missing cannot sign in: Edit it under Login apps.') : null
+      )
+    : null
+  let body = null
+  if (kind === 'applemail')
+    body = h(
+      'div',
+      { class: 'guide' },
+      h('p', { class: 'hint' }, 'Any account already in Mail on this Mac (iCloud, Yahoo, Outlook.com, any IMAP): no login app needed. Mail keeps the sign-in.'),
+      h('ol', { class: 'steps' }, APPLE_STEPS_ANY.map((t) => h('li', {}, t))),
+      appleSection()
+    )
+  else if (kind === 'outlook') {
+    const route = onMac ? S.addRoute : 'app'
+    body = [
+      !onMac
+        ? null
+        : h(
+        'div',
+        { class: 'seg', role: 'radiogroup', 'aria-label': 'How' },
+        [
+          ['apple', 'Through Apple Mail'],
+          ['app', 'With a Microsoft login app']
+        ].map(([id, label]) =>
+          h('button', { class: route === id ? 'on' : '', role: 'radio', 'aria-checked': String(route === id), onclick: () => ((S.addRoute = id), render()) }, label)
+        )
+      ),
+      route === 'apple'
+        ? h(
+            'div',
+            { class: 'guide' },
+            h(
+              'p',
+              { class: 'hint' },
+              'Best for a personal Outlook.com or Hotmail: Microsoft lets those make a login app only with Azure. Mail on this Mac keeps the sign-in; no app, no secret. Works when Orca runs on this Mac.'
+            ),
+            h('ol', { class: 'steps' }, APPLE_STEPS.map((t) => h('li', {}, t))),
+            appleSection()
+          )
+        : [
+            h('p', { class: 'hint' }, 'For Microsoft 365 at work, or an Outlook.com with access to Entra (Azure).'),
+            signIns,
+            setupPart('outlook')
+          ]
+    ]
+  } else if (kind) body = [signIns, setupPart(kind)]
+  return [
+    h('h2', { class: 'sec' }, 'Add a mailbox'),
+    h(
+      'div',
+      { class: 'kinds', role: 'radiogroup', 'aria-label': 'Mail provider' },
+      KINDS.filter((k) => k.id !== 'applemail' || onMac).map((k) =>
+        h(
+          'button',
+          { class: `kind${kind === k.id ? ' on' : ''}`, role: 'radio', 'aria-checked': String(kind === k.id), onclick: () => pickKind(k.id) },
+          h('b', {}, k.label),
+          h('span', {}, k.sub)
+        )
+      )
+    ),
+    body
+  ]
 }
 
 function accountsScreen() {
@@ -1535,8 +1713,6 @@ function accountsScreen() {
         )
       )
     : null
-  // No app yet: the form is open, as there is nothing else to do.
-  if (st && apps.length === 0 && !S.appForm) S.appForm = newAppForm()
   return page([
     h(
       'div',
@@ -1545,19 +1721,17 @@ function accountsScreen() {
     ),
     h('h1', { class: 'flat' }, 'Mailboxes'),
     banners(),
-    rows.length ? rows : h('div', { class: 'hint' }, 'No mailbox yet. Add one from Apple Mail, or with a login app below.'),
+    rows.length ? rows : h('div', { class: 'hint' }, 'No mailbox yet. Pick one below.'),
     flow,
-    appleSection(),
-    h('h2', { class: 'sec' }, 'Login apps', h('span', { class: 'num' }, String(apps.length))),
-    h('p', { class: 'hint' }, 'One Google app can sign in many Gmail mailboxes. Add another when a Google Workspace needs its own app.'),
-    apps.map(appRow),
-    S.appForm
-      ? appForm()
-      : h(
-          'div',
-          { class: 'row-btns' },
-          h('button', { class: 'btn ghost', onclick: () => ((S.appForm = newAppForm()), render()) }, '+ New login app')
-        )
+    addSection(),
+    apps.length
+      ? [
+          h('h2', { class: 'sec' }, 'Login apps', h('span', { class: 'num' }, String(apps.length))),
+          h('p', { class: 'hint' }, 'One app signs in many mailboxes of its kind. A Google Workspace that allows only its own apps needs its own.'),
+          apps.map(appRow),
+          S.appForm?.id ? appForm(S.appForm) : null
+        ]
+      : null
   ])
 }
 
