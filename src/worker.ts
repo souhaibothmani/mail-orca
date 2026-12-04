@@ -113,6 +113,46 @@ async function useKeychain(orca: OrcaWorkerApi): Promise<boolean | null> {
   }
 }
 
+/** The clipboard commands of each system, tried in order. */
+const CLIPBOARD: Record<string, [string, string[]][]> = {
+  darwin: [['/usr/bin/pbcopy', []]],
+  linux: [
+    ['wl-copy', []],
+    ['xclip', ['-selection', 'clipboard']],
+    ['xsel', ['--clipboard', '--input']]
+  ]
+}
+
+/** Puts text on the clipboard with the system's own command; fails when none works. */
+export async function copyToClipboard(text: string): Promise<void> {
+  const { spawn } = await import('node:child_process')
+  for (const [bin, args] of CLIPBOARD[process.platform] ?? []) {
+    const ok = await new Promise<boolean>((done) => {
+      try {
+        const child = spawn(bin, args, { stdio: ['pipe', 'ignore', 'ignore'] })
+        const timer = setTimeout(() => {
+          child.kill()
+          done(false)
+        }, 3000)
+        child.on('error', () => {
+          clearTimeout(timer)
+          done(false)
+        })
+        child.on('close', (code) => {
+          clearTimeout(timer)
+          done(code === 0)
+        })
+        child.stdin?.on('error', () => undefined)
+        child.stdin?.end(text)
+      } catch {
+        done(false)
+      }
+    })
+    if (ok) return
+  }
+  throw fail('unavailable', 'No clipboard here. Open "Show the prompt", select it and copy it by hand.')
+}
+
 let stopNotifier: (() => void) | null = null
 let stopTick: (() => void) | null = null
 let flushInbox: (() => Promise<unknown>) | null = null
@@ -1450,6 +1490,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** What a reply starts with: who it goes to and its subject. The panel fills its fields with it. */
   /** A web link in Orca's own browser (the panel asked the person where to open it). */
+  orca.panels.handle('clipboard.copy', async ({ text }) => {
+    if (typeof text !== 'string' || !text || text.length > 20_000) throw fail('invalid_params', 'Nothing to copy.')
+    await copyToClipboard(text)
+    return { ok: true as const }
+  })
+
   orca.panels.handle('link.orca', async ({ url }) => {
     await openInOrca(String(url ?? ''))
     return { ok: true as const }

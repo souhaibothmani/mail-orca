@@ -120,14 +120,15 @@ this client id (Admin console → Security → API controls → App access contr
 
 The plugin asks for `ZohoMail.accounts.READ`, `ZohoMail.folders.READ` and `ZohoMail.messages.ALL`.
 Zoho gives no unread count: the plugin counts the unread mails of the Inbox, up to 200.
-Port 47913 must be free during the sign-in; if it is not, paste the address as in step 3 below.
+Port 47913 must be free during the sign-in; if it is not, paste the address as in step 4 below.
 
 ### Apple Mail (any account already in Mail on this Mac, Outlook.com included)
 
 When you cannot make a login app (a personal Outlook.com with no Azure access, for example), add
 the account to Apple Mail on the Mac that runs Orca, then:
 
-1. **Mailboxes → Add from Apple Mail**. macOS asks once: "Orca wants to control Mail". Allow.
+1. **Mailboxes → Add a mailbox → Apple Mail** (or **Outlook → Through Apple Mail**), then **Look in
+   Apple Mail**. macOS asks once: "Orca wants to control Mail". Allow.
    (Later: System Settings → Privacy & Security → Automation → Orca → Mail.)
 2. Click **Add** on the address. It joins All inboxes like the others.
 
@@ -141,19 +142,28 @@ that list, the Orca build itself does not allow controlling other apps: then thi
 
 ### In the panel
 
-1. **Mailboxes → + New login app**: pick Google, Microsoft or Zoho, give it a name (for example
-   "Personal" or "Acme Workspace"), paste the client ID (and for Google and Zoho the client
-   secret; for Zoho also pick the region).
-   **Add login app**. Repeat for each login app.
-2. On a login app, **Add Gmail**, **Add Outlook** or **Add Zoho Mail**. The browser opens; sign in and allow access.
-3. The browser comes back to a local address (`http://127.0.0.1:…` or `http://localhost:…`) that
+1. **Mailboxes → Add a mailbox**: pick **Gmail**, **Outlook**, **Zoho Mail**, or (on a Mac)
+   **Apple Mail** for any account already in Mail.
+2. A login app of that kind already there: **Sign in with "…"**. Else the setup opens:
+   - **Let Claude do it**: **Copy the prompt**, open the console in Chrome, open Claude in Chrome
+     (the browser extension) and paste it. Claude makes the login app with the exact values
+     (redirect, scopes, home page) and gives you the client ID (and secret).
+   - **Or do it by hand**: the same steps, one by one (also in the sections above).
+   - Zoho: pick the region first; the prompt and the steps follow it.
+3. Paste the client ID (and secret), **Save and sign in**. The browser opens; sign in and allow
+   access.
+4. The browser comes back to a local address (`http://127.0.0.1:…` or `http://localhost:…`) that
    the plugin listens on for 10 minutes, and says "Mailbox connected". If the browser shows "can't
    connect" instead, copy the whole address from its address bar into the panel and press
    **Finish**.
-4. Repeat for every mailbox. Each one's refresh token stays in the OS keychain (plugin storage when
-   the machine has no keychain). **Remove** forgets it; the mailbox itself is not touched.
-5. A login app with mailboxes cannot be removed: remove its mailboxes first. **Edit** changes its
-   name, client ID or secret (empty fields keep the old value).
+5. **Outlook** offers two routes. **Through Apple Mail** (first for a personal Outlook.com or
+   Hotmail, which cannot make a login app without Azure; shown only when Orca runs on a Mac): add
+   the account in Mail on this Mac, then **Look in Apple Mail → Add**. **With a Microsoft login
+   app**: as above.
+6. Each mailbox's refresh token stays in the OS keychain (plugin storage when the machine has no
+   keychain). **Remove** forgets it; the mailbox itself is not touched. Under **Login apps**,
+   **Edit** changes an app's name, client ID or secret (empty fields keep the old value); an app
+   with mailboxes cannot be removed.
 
 From 0.1, the single setup becomes two login apps, "Google" and "Microsoft", on the first start;
 mailboxes added before keep working with them.

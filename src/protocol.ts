@@ -59,6 +59,8 @@ declare module 'orca' {
      */
     'mail.image': { input: MailRef & { src: string }; output: { data: string | null; pieces?: number; later?: boolean } }
     'link.orca': { input: { url: string }; output: { ok: true } }
+    /** Puts text on this machine's clipboard (the panel frame may have no clipboard of its own). */
+    'clipboard.copy': { input: { text: string }; output: { ok: true } }
     'mail.imagePiece': { input: MailRef & { src: string; index: number }; output: { piece: string | null } }
     /** An attached file (the `index`-th of `MailFull.files`): ready with its pieces, still on its way, or gone. */
     'mail.file': {

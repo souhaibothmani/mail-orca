@@ -1302,3 +1302,101 @@ h2.sec .num,
   font-size: 12px;
   padding: 2px 0 6px;
 }
+
+/* ---------- Add a mailbox ---------- */
+
+.kinds {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin: 8px 0 12px;
+}
+
+.kind {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: none;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.kind span {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.kind:hover,
+.kind.on {
+  background: var(--hover);
+}
+
+.kind.on {
+  border-color: var(--fg);
+}
+
+.guide {
+  margin: 8px 0 16px;
+}
+
+.step-h {
+  margin: 16px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.claude {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+
+.claude p {
+  margin: 6px 0;
+}
+
+.claude .row-btns {
+  margin: 8px 0 4px;
+}
+
+.guide details {
+  margin: 8px 0;
+}
+
+.guide summary {
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.prompt {
+  max-height: 240px;
+  overflow: auto;
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--hover);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+.steps {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+
+.steps li {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+
+.have {
+  margin: 8px 0;
+}
