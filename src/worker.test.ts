@@ -159,7 +159,10 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
           const q = decodeURIComponent(url.split('$search=')[1].split('&')[0]).replace(/"/g, '').toLowerCase()
           return json({
             value: q.includes('plan')
-              ? [{ id: 'o-arch', conversationId: 'c', from: { emailAddress: { name: 'Ivy', address: 'ivy@north.test' } }, subject: 'Plan archived', bodyPreview: 'old', receivedDateTime: new Date(9000).toISOString(), isRead: true, hasAttachments: false }]
+              ? [
+                  { id: 'o-arch', conversationId: 'c', parentFolderId: 'F-ARCHIVE', from: { emailAddress: { name: 'Ivy', address: 'ivy@north.test' } }, subject: 'Plan archived', bodyPreview: 'old', receivedDateTime: new Date(9000).toISOString(), isRead: true, hasAttachments: false },
+                  { id: 'o-junk', conversationId: 'j', parentFolderId: 'F-JUNK', from: { emailAddress: { name: 'Spam', address: 'x@spam.test' } }, subject: 'Plan cheap', bodyPreview: 'x', receivedDateTime: new Date(9500).toISOString(), isRead: false, hasAttachments: false }
+                ]
               : []
           })
         }
@@ -168,6 +171,8 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
         })
       }
       if (path.startsWith('/mailFolders/inbox?')) return json({ unreadItemCount: outlook.filter((m) => !m.isRead).length })
+      if (path.startsWith('/mailFolders/deleteditems?')) return json({ id: 'F-TRASH' })
+      if (path.startsWith('/mailFolders/junkemail?')) return json({ id: 'F-JUNK' })
       const one = /^\/messages\/([^/?]+)(\/(\w+))?/.exec(path)
       if (one) {
         const m = outlook.find((x) => x.id === one[1])
@@ -1098,6 +1103,7 @@ test('search across mailboxes: each mailbox searches every folder, newest first;
   await worker.request('inbox.load', { fresh: true })
   const before = api.calls.length
   const r = await worker.request('mail.search', { query: 'plan', view: 'all' })
+  // Junk (and Deleted Items) stay out, as Gmail leaves out Spam and Trash.
   assert.deepEqual(r.results.map((m) => [m.accountId, m.id]), [
     ['outlook:me@outlook.com', 'o-arch'],
     ['gmail:me@gmail.com', 'g1']
@@ -1111,4 +1117,41 @@ test('search across mailboxes: each mailbox searches every folder, newest first;
   assert.deepEqual(down.failed, ['Me@Gmail.com'])
   assert.deepEqual((await worker.request('mail.search', { query: 'p', view: 'all' })).results, [], 'one letter: nothing asked')
   await worker.deactivate()
+})
+
+test('Apple Mail search: every word, and only the newest of searches typed quickly runs', async () => {
+  const { SCRIPTS } = await import('./applemail')
+  const asked: { words: string[] }[] = []
+  let release: () => void = () => undefined
+  main.useAppleMailRunner(async (script, input) => {
+    const i = input as Record<string, unknown>
+    if (script === SCRIPTS.accounts) return [{ name: 'Outlook', emails: ['me@outlook.com'], enabled: true }]
+    if (script === SCRIPTS.list) return { mails: [], next: null, unread: 0 }
+    if (script === SCRIPTS.search) {
+      asked.push({ words: i.words as string[] })
+      await new Promise<void>((r) => (release = r))
+      return [{ id: '7', at: 5, read: true, subject: 'Invoice March', sender: 'Bo <bo@b.io>', snippet: null }]
+    }
+    return true
+  })
+  try {
+    const worker = await mountWorker(main, { host: mockHost() })
+    await worker.request('applemail.add', { name: 'Outlook', email: 'me@outlook.com' })
+    const first = worker.request('mail.search', { query: 'inv', view: 'all' })
+    await new Promise((r) => setTimeout(r, 20))
+    const second = worker.request('mail.search', { query: 'invo', view: 'all' })
+    const third = worker.request('mail.search', { query: 'invoice march', view: 'all' })
+    await new Promise((r) => setTimeout(r, 20))
+    release()
+    await first
+    await new Promise((r) => setTimeout(r, 20))
+    release()
+    const [b, c] = await Promise.all([second, third])
+    assert.deepEqual(asked.map((a) => a.words), [['inv'], ['invoice', 'march']], 'the middle search never ran')
+    assert.deepEqual(b.results, [])
+    assert.deepEqual(c.results.map((m) => [m.id, m.subject, m.from.email]), [['7', 'Invoice March', 'bo@b.io']])
+    await worker.deactivate()
+  } finally {
+    main.useAppleMailRunner(null)
+  }
 })

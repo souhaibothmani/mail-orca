@@ -143,8 +143,12 @@ const busy = () => S.pending > 0
 function setView(view) {
   S.view = view
   S.menu = null
-  // The same words, now in the mailbox (or all) just chosen.
-  if (S.search) setTimeout(() => searchFor(S.search?.q ?? ''), 0)
+  // The same words, now in the mailbox (or all) just chosen; the old mailbox's finds go.
+  if (S.search) {
+    S.search.remote = []
+    S.search.failed = []
+    setTimeout(() => searchFor(S.search?.q ?? ''), 0)
+  }
   try {
     localStorage.setItem(VIEW_KEY, view)
   } catch {}
@@ -207,7 +211,16 @@ async function load(fresh = false, quiet = false) {
 
 /** A change the worker announced (or this panel made): rows and counts follow at once. */
 function applyChange({ accountId, id, archived, unread }) {
-  if (!S.data) return
+  // Rows the search found on the server follow too: gone when archived, read state as it is now.
+  if (S.search?.remote.length) {
+    S.search.remote = archived
+      ? S.search.remote.filter((m) => !(m.accountId === accountId && m.id === id))
+      : S.search.remote.map((m) => (m.accountId === accountId && m.id === id && unread !== undefined ? { ...m, unread } : m))
+  }
+  if (!S.data) {
+    render()
+    return
+  }
   S.data = {
     ...S.data,
     boxes: S.data.boxes.map((b) => {
@@ -823,10 +836,7 @@ function searchBar() {
         closeSearch()
       } else if (e.key === 'Enter' && !e.isComposing) {
         // The newest result opens; arrows and Tab reach the rows.
-        const first = searchResults(
-          mailsOf(S.data, S.view).filter((m) => matchesQuery(m, sr.q)),
-          sr.remote
-        )[0]
+        const first = visibleResults()[0]
         if (first) openMail(first)
       }
     }
@@ -840,13 +850,24 @@ function searchBar() {
   )
 }
 
+/**
+ * What the search shows, and what Enter opens: nothing under 2 letters; loaded rows that match
+ * and the server's finds, both only of the mailbox (or all) shown now.
+ */
+function visibleResults() {
+  const sr = S.search
+  if (!sr || sr.q.trim().length < 2) return []
+  const remote = sr.remote.filter((m) => S.view === ALL || m.accountId === S.view)
+  return searchResults(
+    mailsOf(S.data, S.view).filter((m) => matchesQuery(m, sr.q)),
+    remote
+  )
+}
+
 function searchList() {
   const sr = S.search
   if (sr.q.trim().length < 2) return h('div', { class: 'hint' }, 'Type at least 2 letters. Gmail words like from: or subject: work too.')
-  const rows = searchResults(
-    mailsOf(S.data, S.view).filter((m) => matchesQuery(m, sr.q)),
-    sr.remote
-  )
+  const rows = visibleResults()
   const status = sr.loading
     ? `${rows.length} found here · searching the mailboxes…`
     : `${rows.length} found${sr.failed.length ? ` · not searched: ${sr.failed.join(', ')}` : ''}`
@@ -1663,7 +1684,8 @@ function lightbox() {
 document.addEventListener(
   'keydown',
   (e) => {
-    if (S.screen === 'compose' || S.lightbox) return
+    // Only from the inbox and a mail: never over a mail being written or a form in Mailboxes.
+    if ((S.screen !== 'inbox' && S.screen !== 'mail') || S.lightbox) return
     const typing = e.target instanceof HTMLElement && (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))
     if (((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') || (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey)) {
       e.preventDefault()

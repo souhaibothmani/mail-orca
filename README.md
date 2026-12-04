@@ -34,8 +34,9 @@ Mail); in Outlook it moves to the Archive folder. The plugin never deletes mail.
 **Cmd+F** (Ctrl+F), **/**, or the magnifier on top searches the mailboxes shown: All inboxes, or the
 one chosen in the switcher. The mails already loaded that match show at once; a moment after you
 stop typing, each mailbox's own search adds what it finds in every folder, older and archived mail
-included (Gmail's words like `from:`, `subject:` or `has:attachment` work too; Apple Mail searches
-its Inbox by subject and sender). Up to 25 per mailbox, newest first. Enter opens the newest, Esc
+included (Gmail's words like `from:`, `subject:` or `has:attachment` work too; Outlook leaves out
+Deleted Items and Junk, as Gmail leaves out Trash and Spam; Apple Mail searches its Inbox, every
+word in the subject or the sender, one search at a time). Up to 25 per mailbox, newest first. Enter opens the newest, Esc
 closes the search; Back from a mail keeps it. A mailbox that does not answer within 20 s is named
 under the search box, the others still show. If Orca keeps Cmd+F for itself, use **/** or the
 magnifier.

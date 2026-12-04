@@ -138,7 +138,7 @@ export function emailsIn(value) {
 const fold = (s) =>
   String(s || '')
     .normalize('NFD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
 
 /**

@@ -13,6 +13,8 @@ export type Runner = (script: string, input: unknown, timeoutMs?: number) => Pro
 const PAGE_SIZE = 25
 /** One script may take this long (a big Inbox); the worker answers the panel earlier anyway. */
 const READ_MS = 45_000
+/** A search script is stopped after this: the worker stops waiting for it at 20 s anyway. */
+const SEARCH_MS = 20_000
 /** Sending waits longer: stopped early, Mail may still send it and the person would send twice. */
 const SEND_MS = 60_000
 
@@ -82,15 +84,17 @@ export const SCRIPTS = {
   /** Inbox mails whose subject or sender holds the words, newest first (Mail's own filter). */
   search: wrap(`
   const b = inbox(account(input.account))
-  const found = b.messages.whose({ _or: [{ subject: { _contains: input.query } }, { sender: { _contains: input.query } }] })
+  // Every word in the subject or the sender, as the panel's own filter does.
+  const found = b.messages.whose({ _and: input.words.map((w) => ({ _or: [{ subject: { _contains: w } }, { sender: { _contains: w } }] })) })
+  // Ids and dates once (each read runs the filter again), then only the newest rows one by one.
   const ids = found.id()
   const dates = found.dateReceived()
-  const reads = found.readStatus()
-  const subjects = found.subject()
-  const senders = found.sender()
-  const rows = ids.map((id, i) => ({ id: String(id), at: dates[i] ? dates[i].getTime() : 0, read: reads[i], subject: subjects[i] || '', sender: senders[i] || '', snippet: null }))
-  rows.sort((x, y) => y.at - x.at)
-  return JSON.stringify(rows.slice(0, input.limit))`),
+  const top = ids.map((id, i) => [id, dates[i] ? dates[i].getTime() : 0]).sort((x, y) => y[1] - x[1]).slice(0, input.limit)
+  const rows = top.map(([id, at]) => {
+    const m = b.messages.byId(id)
+    return { id: String(id), at: at, read: m.readStatus(), subject: m.subject() || '', sender: m.sender() || '', snippet: null }
+  })
+  return JSON.stringify(rows)`),
 
   /** One message: its raw source, parsed in the worker. */
   get: wrap(`
@@ -213,6 +217,9 @@ export async function listMailAccounts(runner: Runner): Promise<MailAccountInfo[
   }
 }
 
+/** The search running for each Apple Mail mailbox, and the newest one asked. */
+const searches = new Map<string, { running: Promise<unknown> | null; latest: number }>()
+
 type Row = { id: string; at: number; read: boolean; subject: string; sender: string; snippet: string | null }
 
 /** One Apple Mail account as a mailbox. `account` is its name in Mail; `me` its address. */
@@ -304,7 +311,23 @@ export function appleMail(accountId: string, account: string, me: Person, runner
       }, SEND_MS)
     },
     async searchMail(query, limit, known) {
-      const rows = await call<Row[]>(SCRIPTS.search, { query, limit })
+      // One search at a time for this account, and only the newest: Mail answers one script at
+      // a time, and older searches would hold up opening, archiving or sending.
+      // Kept per mailbox, not per call: each request builds its own helper.
+      let st = searches.get(accountId)
+      if (!st) searches.set(accountId, (st = { running: null, latest: 0 }))
+      const mine = ++st.latest
+      while (st.running) await st.running.catch(() => undefined)
+      if (mine !== st.latest) return []
+      const words = query.split(/\s+/).filter(Boolean).slice(0, 8)
+      const asked = call<Row[]>(SCRIPTS.search, { words, limit }, SEARCH_MS)
+      st.running = asked
+      let rows: Row[]
+      try {
+        rows = await asked
+      } finally {
+        if (st.running === asked) st.running = null
+      }
       return rows.map((r) => {
         const k = known.get(r.id)
         return {

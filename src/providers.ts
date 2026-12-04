@@ -285,6 +285,15 @@ function outlookSummary(accountId: string, m: GraphMessage): MailSummary {
 
 export function outlook(accountId: string, http: Http): MailApi {
   const msg = (id: string) => `${GRAPH}/messages/${encodeURIComponent(id)}`
+  /** The ids of Deleted Items and Junk, read once per mailbox (a failure is tried again later). */
+  let trash: Promise<Set<string>> | null = null
+  const trashFolders = () =>
+    (trash ??= Promise.all(
+      ['deleteditems', 'junkemail'].map((f) => http<{ id?: string }>('GET', `${GRAPH}/mailFolders/${f}?$select=id`).then((x) => x.id ?? '').catch(() => ''))
+    ).then((ids) => {
+      if (ids.some((id) => !id)) trash = null
+      return new Set(ids.filter(Boolean))
+    }))
   return {
     async list(cursor) {
       // The next page is a whole URL Graph gives; only Graph's own host is followed.
@@ -302,8 +311,12 @@ export function outlook(accountId: string, http: Http): MailApi {
     async searchMail(query, limit) {
       // Graph's search over every folder; a quote would end the search string, so none go in.
       const q = encodeURIComponent(`"${query.replace(/["\\]/g, ' ')}"`)
-      const page = await http<{ value?: GraphMessage[] }>('GET', `${GRAPH}/messages?$search=${q}&$top=${limit}&$select=${SUMMARY_FIELDS}`)
-      return (page.value ?? []).map((m) => outlookSummary(accountId, m))
+      const [page, skip] = await Promise.all([
+        http<{ value?: (GraphMessage & { parentFolderId?: string })[] }>('GET', `${GRAPH}/messages?$search=${q}&$top=${limit}&$select=${SUMMARY_FIELDS},parentFolderId`),
+        trashFolders()
+      ])
+      // Deleted Items and Junk stay out, as Gmail's search leaves out Trash and Spam.
+      return (page.value ?? []).filter((m) => !m.parentFolderId || !skip.has(m.parentFolderId)).map((m) => outlookSummary(accountId, m))
     },
     async get(id) {
       const m = await http<GraphMessage>(
