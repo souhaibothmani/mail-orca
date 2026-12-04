@@ -100,7 +100,13 @@ const answers = {
 }
 window.orca = {
   plugin: {
-    request: async (name, input) => { await new Promise((r) => setTimeout(r, 20)); return answers[name](input) },
+    request: async (name, input) => {
+      // As Orca: the input must be plain JSON, no field set to undefined.
+      const json = (v) => v === null || ['string', 'number', 'boolean'].includes(typeof v) || (Array.isArray(v) ? v.every(json) : typeof v === 'object' && Object.values(v).every(json))
+      if (input !== undefined && !json(input)) throw Object.assign(new Error('input: Invalid input'), { code: 'invalid_params' })
+      await new Promise((r) => setTimeout(r, 20))
+      return answers[name](input)
+    },
     on: (e, fn) => { (handlers[e] ||= []).push(fn); return { dispose() {} } }
   },
   shell: { openExternal: async (url) => { window.__opened = url; return { opened: true } } },

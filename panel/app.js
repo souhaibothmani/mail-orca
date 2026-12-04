@@ -200,7 +200,12 @@ async function run(work, quiet = false) {
   }
 }
 
-const request = (name, input) => orca.plugin.request(name, input)
+/**
+ * Orca checks a request's input as JSON and refuses a field set to undefined ("input: Invalid
+ * input"): such fields leave before it goes, as JSON.stringify would drop them.
+ */
+const jsonInput = (input) => (input === undefined ? undefined : JSON.parse(JSON.stringify(input)))
+const request = (name, input) => orca.plugin.request(name, jsonInput(input))
 
 async function loadState() {
   const answer = await run(() => request('accounts.list'))
@@ -571,6 +576,8 @@ function pickKind(kind) {
   const has = (S.state?.apps ?? []).some((a) => a.provider === kind)
   S.guideForm = S.addKind && kind !== 'applemail' && !has ? guidedForm(kind) : null
   S.guideOpen = { prompt: false, hand: false }
+  S.appForm = null
+  S.appRemoveArmed = null
   if (kind === 'outlook') S.addRoute = has || !onMac ? 'app' : 'apple'
   render()
 }
@@ -1383,7 +1390,7 @@ const idTail = (id) => (id.length > 20 ? `${id.slice(0, 20)}…` : id)
 function appForm(f) {
   const editing = !!f.id
   // Two forms can show at once (a new app above, an Edit below): their fields must not mix.
-  const pre = f.guided ? 'guide' : 'app'
+  const pre = f.guided ? 'guide' : `app-${f.id ?? 'new'}`
   const input = (label, key, opts = {}) =>
     h(
       'label',
@@ -1467,22 +1474,18 @@ function appRow(a) {
     h(
       'div',
       { class: 'text' },
-      h('div', { class: 'label' }, appName(a)),
+      h('div', { class: 'label' }, a.label),
       h(
         'div',
         { class: 'sub' },
         `${idTail(a.clientId)}${a.region ? ` · ${a.region}` : ''} · ${users} mailbox${users === 1 ? '' : 'es'}`,
-        a.hasSecret ? null : h('span', { class: 'bad' }, ' · client secret missing')
-      )
+      ),
+      a.hasSecret ? null : h('div', { class: 'bad' }, 'Client secret missing: Edit it to sign in.')
     ),
     h(
       'div',
       { class: 'app-btns' },
-      h(
-        'button',
-        { class: 'btn primary', disabled: busy() || !a.hasSecret, onclick: () => startSignIn(a) },
-        a.provider === 'gmail' ? 'Add Gmail' : a.provider === 'zoho' ? 'Add Zoho Mail' : 'Add Outlook'
-      ),
+      h('button', { class: 'btn primary', disabled: busy() || !a.hasSecret, onclick: () => startSignIn(a) }, 'Sign in'),
       h(
         'button',
         {
@@ -1504,7 +1507,9 @@ function appRow(a) {
         'Edit'
       ),
       h('button', { class: 'btn ghost', onclick: () => ((S.appRemoveArmed = a.id), render()) }, 'Remove')
-    )
+    ),
+    // Its Edit form opens under it.
+    S.appForm?.id === a.id ? appForm(S.appForm) : null
   )
 }
 
@@ -1582,13 +1587,14 @@ function addSection() {
     ? h(
         'div',
         { class: 'have' },
-        h('p', { class: 'hint' }, 'Sign in with a login app you already have (one app serves many mailboxes):'),
         h(
-          'div',
-          { class: 'row-btns' },
-          mine.map((a) => h('button', { class: 'btn primary', disabled: busy() || !a.hasSecret, onclick: () => startSignIn(a) }, `Sign in with “${a.label}”`))
+          'p',
+          { class: 'hint' },
+          kind === 'gmail'
+            ? 'Your login apps (one app serves many mailboxes; a Google Workspace that allows only its own apps needs its own):'
+            : 'Your login apps (one app serves many mailboxes):'
         ),
-        mine.some((a) => !a.hasSecret) ? h('p', { class: 'hint' }, 'An app with its client secret missing cannot sign in: Edit it under Login apps.') : null
+        mine.map(appRow)
       )
     : null
   let body = null
@@ -1724,14 +1730,6 @@ function accountsScreen() {
     rows.length ? rows : h('div', { class: 'hint' }, 'No mailbox yet. Pick one below.'),
     flow,
     addSection(),
-    apps.length
-      ? [
-          h('h2', { class: 'sec' }, 'Login apps', h('span', { class: 'num' }, String(apps.length))),
-          h('p', { class: 'hint' }, 'One app signs in many mailboxes of its kind. A Google Workspace that allows only its own apps needs its own.'),
-          apps.map(appRow),
-          S.appForm?.id ? appForm(S.appForm) : null
-        ]
-      : null
   ])
 }
 
