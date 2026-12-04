@@ -30,6 +30,16 @@ Gmail, Outlook and Zoho Mail in Orca's right sidebar. Every inbox in one list, o
 Mail); in Outlook it moves to the Archive folder; in Zoho Mail it gets Zoho's own Archive mark (it
 leaves the Inbox list and stays findable). The plugin never deletes mail.
 
+## Sent
+
+The paper plane on top shows the **Sent** folder of the mailboxes shown (All inboxes, or the one
+chosen in the switcher): who each mail went to, newest first, 25 per mailbox and **Load older sent
+mail** for more. A click opens the mail as usual; the paper plane again (or Back from a mail, then
+the paper plane) goes back to the Inbox. Each mailbox's own Sent folder: Gmail's SENT label,
+Outlook's Sent Items, Zoho's Sent, and in Apple Mail the account's Sent folder by its usual names
+(Sent, Sent Messages, Sent Items, Posta inviata, …). The list is kept a minute; the refresh button
+reads it again, and a mail you send makes its mailbox read again.
+
 ## Search
 
 **Cmd+F** (Ctrl+F), **/**, or the magnifier on top searches the mailboxes shown: All inboxes, or the

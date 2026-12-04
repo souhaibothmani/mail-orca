@@ -60,6 +60,8 @@ let RELOAD_ANSWER_MS = 22_000
 let SEND_ANSWER_MS = 20_000
 /** A mailbox's part of a search answers within this, or is left out (listed as failed). */
 const SEARCH_MAIL_MS = 20_000
+/** A Sent folder read is shown again without a new read for this long. */
+const SENT_KEPT_MS = 60_000
 /** Results per mailbox for one search. */
 const SEARCH_LIMIT = 25
 /** A remote people search answers within this, else with the people already known. */
@@ -998,6 +1000,67 @@ export default function activate(orca: OrcaWorkerApi): void {
     return answerInbox(inbox, since)
   })
 
+  // ---------- Sent ----------
+
+  /** Each mailbox's Sent folder as last read: in memory only, a minute, so going back and forth is quick. */
+  const sentKept = new Map<string, { at: number; box: InboxBox }>()
+  /** Rises at each send of a mailbox: a read that started before it is not kept. */
+  const sentGen = new Map<string, number>()
+  /**
+   * When each mailbox last sent. Outlook and Apple Mail put the copy in Sent a few seconds after
+   * the send: a read soon after one is kept only briefly, so the next look reads again.
+   */
+  const sentAt = new Map<string, number>()
+  const keptSince = (accountId: string) => (Date.now() - (sentAt.get(accountId) ?? 0) < 30_000 ? Date.now() - SENT_KEPT_MS + 5_000 : Date.now())
+  /** A Sent row as kept: unread never, at most 5 recipients (the panel shows 2 and "+n"). */
+  const sentRows = (mails: MailSummary[]) =>
+    mails.map((m) => ({ ...m, unread: false, ...(m.to && m.to.length > 5 ? { to: m.to.slice(0, 5), toMore: m.to.length - 5 } : {}) }))
+
+  orca.panels.handle('sent.load', async ({ fresh }) => {
+    const list = await accounts()
+    for (const id of sentKept.keys()) if (!list.some((a) => a.id === id)) sentKept.delete(id)
+    const boxes = await Promise.all(
+      list.map(async (a): Promise<InboxBox> => {
+        const kept = sentKept.get(a.id)
+        if (!fresh && kept && Date.now() - kept.at < SENT_KEPT_MS) return kept.box
+        const stale = { accountId: a.id, mails: kept?.box.mails ?? [], unread: null, next: kept?.box.next ?? null }
+        try {
+          // Every mailbox at once, each within the time a panel request has.
+          const gen = sentGen.get(a.id) ?? 0
+          const page = await within(apiFor(a).listSent(null), RELOAD_ANSWER_MS, () => null)
+          if (!page) return { ...stale, error: 'The mail server is slow right now. Try again in a moment.' }
+          const box: InboxBox = { accountId: a.id, mails: sentRows(page.mails), unread: null, next: page.next, error: null }
+          if ((sentGen.get(a.id) ?? 0) === gen) sentKept.set(a.id, { at: keptSince(a.id), box })
+          return box
+        } catch (e) {
+          return { ...stale, error: (e as Error).message }
+        }
+      })
+    )
+    return { boxes, loadedAt: Date.now() }
+  })
+
+  orca.panels.handle('sent.more', async ({ accountId }) => {
+    const account = await accountOf(accountId)
+    const kept = sentKept.get(accountId)
+    // Already at its end: nothing more to read.
+    if (kept && !kept.box.next) return { boxes: [kept.box], loadedAt: Date.now(), only: accountId }
+    const gen = sentGen.get(accountId) ?? 0
+    // Nothing kept (a send, a restart): the first page again, which the panel puts in place.
+    const page = await within(apiFor(account).listSent(kept ? kept.box.next : null), ANSWER_MS, slowAnswer)
+    const before = kept?.box.mails ?? []
+    const seen = new Set(before.map((m) => m.id))
+    const box: InboxBox = {
+      accountId,
+      mails: [...before, ...sentRows(page.mails).filter((m) => !seen.has(m.id))].slice(0, KEPT_PER_BOX),
+      unread: null,
+      next: page.next,
+      error: null
+    }
+    if ((sentGen.get(accountId) ?? 0) === gen) sentKept.set(accountId, { at: kept?.at ?? keptSince(accountId), box })
+    return { boxes: [box], loadedAt: Date.now(), only: accountId }
+  })
+
   /** Only the one mailbox, when the panel can put it in its own copy (`only`); else the whole inbox. */
   const oneBox = (data: InboxData, box: InboxBox) => ({ boxes: [box], loadedAt: data.loadedAt, only: box.accountId })
 
@@ -1256,6 +1319,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       const reply = out.reply ? { mail: (await fullMail(account, out.reply.id)).mail, all: out.reply.all } : undefined
       posted = true
       await api.send({ to: to.people, cc: cc.people, subject: out.subject, text: out.body, reply }, out.draft)
+      // The Sent folder changed: the next look reads it again.
+      if (!out.draft) {
+        sentKept.delete(out.accountId)
+        sentGen.set(out.accountId, (sentGen.get(out.accountId) ?? 0) + 1)
+        sentAt.set(out.accountId, Date.now())
+      }
       // People you write to are the best suggestions next time.
       learn([...to.people, ...cc.people], 3)
       return false

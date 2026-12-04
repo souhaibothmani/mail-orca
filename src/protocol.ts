@@ -31,6 +31,10 @@ declare module 'orca' {
     /** The next page of one mailbox's inbox, older than what is shown. */
     /** `only`: the answer holds just that mailbox, to put in place of the panel's; else the whole inbox. */
     'inbox.more': { input: { accountId: string }; output: InboxData & { only?: string } }
+    /** Every mailbox's Sent folder, first page (kept a minute unless `fresh`); a mailbox that fails has its `error`. */
+    'sent.load': { input: { fresh?: boolean }; output: InboxData }
+    /** The next page of one mailbox's Sent folder. */
+    'sent.more': { input: { accountId: string }; output: InboxData & { only: string } }
     /** One message in full. Marks it read. */
     /** A body over one answer comes empty, with `body`: the panel joins its pieces (`mail.bodyPiece`). */
     /** `unread`: the panel's row shows it unread, so it is marked read even if the worker's copy says not. */
@@ -158,6 +162,10 @@ export type MailSummary = {
   date: number
   unread: boolean
   attachments: boolean
+  /** Who it went to: rows of the Sent folder (and where the provider gives it). */
+  to?: Person[]
+  /** Sent rows: recipients left out of `to` (it keeps 5). */
+  toMore?: number
 }
 
 export type MailFull = MailSummary & {

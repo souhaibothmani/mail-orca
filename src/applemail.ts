@@ -13,6 +13,8 @@ export type Runner = (script: string, input: unknown, timeoutMs?: number) => Pro
 const PAGE_SIZE = 25
 /** One script may take this long (a big Inbox); the worker answers the panel earlier anyway. */
 const READ_MS = 45_000
+/** A Sent list script is stopped after this: the worker stops waiting for it at 22 s anyway. */
+const SENT_MS = 22_000
 /** A search script is stopped after this: the worker stops waiting for it at 20 s anyway. */
 const SEARCH_MS = 20_000
 /** Sending waits longer: stopped early, Mail may still send it and the person would send twice. */
@@ -37,9 +39,22 @@ function inbox(acc) {
   if (!b) throw new Error('NO_INBOX')
   return b
 }
+// The Sent folder by its usual names (Mail names it per account and language).
+function sentBox(acc) {
+  const b = box(acc, /^(sent|sent messages|sent items|sent mail|posta inviata|elementi inviati|inviati|gesendet|gesendete elemente|envoy[ée]s|[ée]l[ée]ments envoy[ée]s|enviados|elementos enviados|verzonden|verzonden items)$/i)
+  if (b) return b
+  // Another name (an IMAP account's own): Mail's own Sent, the part of this account.
+  try {
+    const all = Mail.sentMailbox.mailboxes()
+    for (let i = 0; i < all.length; i++) if (all[i].account().name() === acc.name()) return all[i]
+  } catch (e) {}
+  throw new Error('NO_SENT')
+}
+// A mail of the Sent folder has an id "s:<id>"; any other is in the Inbox.
 function message(acc, id) {
-  const b = inbox(acc)
-  const m = b.messages.byId(Number(id))
+  const sent = String(id).startsWith('s:')
+  const b = sent ? sentBox(acc) : inbox(acc)
+  const m = b.messages.byId(Number(sent ? String(id).slice(2) : id))
   try { m.id() } catch (e) { throw new Error('NO_MESSAGE') }
   return m
 }
@@ -65,7 +80,8 @@ export const SCRIPTS = {
    * has them for the others).
    */
   list: wrap(`
-  const b = inbox(account(input.account))
+  const sent = input.folder === 'sent'
+  const b = sent ? sentBox(account(input.account)) : inbox(account(input.account))
   const ids = b.messages.id()
   const dates = b.messages.dateReceived()
   const reads = b.messages.readStatus()
@@ -73,14 +89,22 @@ export const SCRIPTS = {
   const page = order.slice(input.offset, input.offset + input.size)
   const known = new Set(input.known)
   const mails = page.map(([id, at, read]) => {
-    if (known.has(String(id))) return { id: String(id), at: at, read: read, subject: null, sender: null, snippet: null }
+    const key = (sent ? 's:' : '') + String(id)
+    if (known.has(key)) return { id: key, at: at, read: read, subject: null, sender: null, snippet: null }
     const m = b.messages.byId(id)
     let snippet = ''
     try { snippet = (m.content() || '').replace(/\\s+/g, ' ').trim().slice(0, 200) } catch (e) {}
-    return { id: String(id), at: at, read: read, subject: m.subject() || '', sender: m.sender() || '', snippet: snippet }
+    let to = null
+    if (sent) {
+      try {
+        const names = m.toRecipients.name()
+        to = m.toRecipients.address().map((a, i) => ({ name: String(names[i] || ''), email: String(a || '') }))
+      } catch (e) { to = [] }
+    }
+    return { id: key, at: at, read: read, subject: m.subject() || '', sender: m.sender() || '', snippet: snippet, to: to }
   })
   const end = input.offset + input.size
-  return JSON.stringify({ mails: mails, next: end < order.length ? String(end) : null, unread: b.unreadCount() })`),
+  return JSON.stringify({ mails: mails, next: end < order.length ? String(end) : null, unread: sent ? null : b.unreadCount() })`),
 
   /** Inbox mails whose subject or sender holds the words, newest first (Mail's own filter). */
   search: wrap(`
@@ -164,6 +188,7 @@ export function explain(error: Error & { code?: string }): Error {
   if (/NO_ACCOUNT/.test(m)) return fail('not_permitted', 'Apple Mail has no account with this name any more. Remove the mailbox and add it again.')
   if (/NO_INBOX/.test(m)) return fail('action_failed', 'Apple Mail shows no Inbox for this account yet. Open Mail once and let it sync.')
   if (/NO_MESSAGE/.test(m)) return fail('conflict', 'This mail is no longer there.', 404)
+  if (/NO_SENT/.test(m)) return fail('action_failed', 'Apple Mail shows no Sent folder for this account.')
   if (/NO_ARCHIVE/.test(m)) return fail('action_failed', 'This account has no Archive folder in Apple Mail.')
   if (/-1712|timed out/i.test(m)) return fail('unavailable', 'Apple Mail did not answer in time. Try again in a moment.')
   if (/TOO_BIG/.test(m)) return fail('action_failed', 'This mail is too big to open here. Open it in Apple Mail.')
@@ -224,7 +249,7 @@ export async function listMailAccounts(runner: Runner): Promise<MailAccountInfo[
 const searches = new Map<string, { running: Promise<unknown> | null; latest: number }>()
 
 /** subject, sender and snippet are null for a row the worker already knows (list only). */
-type Row = { id: string; at: number; read: boolean; subject: string | null; sender: string | null; snippet: string | null }
+type Row = { id: string; at: number; read: boolean; subject: string | null; sender: string | null; snippet: string | null; to?: Person[] | null }
 
 /** One Apple Mail account as a mailbox. `account` is its name in Mail; `me` its address. */
 export function appleMail(accountId: string, account: string, me: Person, runner: Runner): MailApi {
@@ -266,6 +291,25 @@ export function appleMail(accountId: string, account: string, me: Person, runner
       })
       lastUnread = page.unread
       return { mails, next: page.next }
+    },
+    async listSent(cursor) {
+      // Within the time the worker waits for it, so the one-at-a-time queue to Mail is not held longer.
+      const page = await call<{ mails: Row[]; next: string | null }>(SCRIPTS.list, { folder: 'sent', offset: cursor ? Number(cursor) || 0 : 0, size: PAGE_SIZE, known: [] }, SENT_MS)
+      return {
+        mails: page.mails.map((r) => ({
+          accountId,
+          id: r.id,
+          threadId: r.id,
+          from: parseAddresses(r.sender ?? '')[0] ?? { name: '', email: '' },
+          subject: decodeHeader(r.subject ?? ''),
+          snippet: r.snippet ?? '',
+          date: r.at,
+          unread: false,
+          attachments: false,
+          to: (r.to ?? []).filter((p) => p.email)
+        })),
+        next: page.next
+      }
     },
     // The list call counts them; no second trip to Mail. The worker asks both at once: wait for it.
     async unread() {

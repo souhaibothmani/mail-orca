@@ -95,6 +95,7 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
         const q = decodeURIComponent(path.split('&q=')[1]).toLowerCase()
         return json({ messages: q.startsWith('ruben') ? [{ id: 'g1' }] : [] })
       }
+      if (path.startsWith('/messages?labelIds=SENT')) return json({ messages: [{ id: 'g2' }] })
       if (path.startsWith('/messages?labelIds=INBOX&labelIds=UNREAD'))
         return json({
           messages: gmail.filter((m) => m.labelIds.includes('INBOX') && m.labelIds.includes('UNREAD')).map((m) => ({ id: m.id }))
@@ -161,6 +162,10 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
     if (url.startsWith(M)) {
       const path = url.slice(M.length)
       if (path.startsWith('/mailFolders/inbox/messages')) return json({ value: outlook })
+      if (path.startsWith('/mailFolders/sentitems/messages'))
+        return json({
+          value: [{ id: 'os1', subject: 'Sent one', isRead: true, sentDateTime: '2026-12-01T10:00:00Z', from: { emailAddress: { address: 'me@outlook.com' } }, toRecipients: [{ emailAddress: { name: 'Bob', address: 'bob@b.io' } }] }]
+        })
       if (path.startsWith('/messages?$search=')) {
         calls.at(-1)!.url = decodeURIComponent(url)
         if (url.includes('$select=id,')) {
@@ -1368,4 +1373,64 @@ test('older mail: only the mailbox that grew comes back, its kept rows are not r
   assert.equal(more.boxes[0].next, null)
   assert.ok(!api.calls.slice(before).some((c) => /\/messages\/g1\?/.test(c.url)), 'the kept row is not read again')
   await worker.deactivate()
+})
+
+test('Sent: each mailbox’s Sent folder with who it went to; kept a minute; read again after a send', async () => {
+  const { api, worker } = await ready()
+  const first = await worker.request('sent.load', {})
+  const byId = Object.fromEntries(first.boxes.map((b) => [b.accountId, b]))
+  assert.deepEqual(
+    byId['gmail:me@gmail.com'].mails.map((m) => [m.id, m.to?.map((p) => p.email)]),
+    [['g2', ['me@gmail.com']]]
+  )
+  assert.deepEqual(
+    byId['outlook:me@outlook.com'].mails.map((m) => [m.id, m.to?.[0]?.name, m.date]),
+    [['os1', 'Bob', Date.parse('2026-12-01T10:00:00Z')]]
+  )
+  const sentCalls = () => api.calls.filter((c) => c.url.includes('labelIds=SENT') || c.url.includes('/mailFolders/sentitems/')).length
+  const n = sentCalls()
+  await worker.request('sent.load', {})
+  assert.equal(sentCalls(), n, 'kept for a minute')
+  await worker.request('mail.send', { accountId: 'outlook:me@outlook.com', to: 'bob@b.io', cc: '', subject: 'Hi', body: 'x', draft: false })
+  await worker.request('sent.load', {})
+  assert.equal(sentCalls(), n + 1, 'only the mailbox that sent reads again')
+  await worker.request('sent.load', { fresh: true })
+  assert.equal(sentCalls(), n + 3)
+  const more = await worker.request('sent.more', { accountId: 'gmail:me@gmail.com' })
+  assert.equal(more.only, 'gmail:me@gmail.com')
+})
+
+test('Apple Mail Sent: ids "s:…", who it went to, open by that id, the next page by offset', async () => {
+  const { SCRIPTS } = await import('./applemail')
+  const runs: { script: string; input: Record<string, unknown> }[] = []
+  const raw = ['From: Me <me@outlook.com>', 'To: Bo <bo@b.io>', 'Subject: Offer', 'Content-Type: text/plain', '', 'Hi Bo'].join('\r\n')
+  main.useAppleMailRunner(async (script, input) => {
+    const i = input as Record<string, unknown>
+    const name = Object.entries(SCRIPTS).find(([, s]) => s === script)?.[0] ?? '?'
+    runs.push({ script: name, input: i })
+    if (name === 'accounts') return [{ name: 'Outlook', emails: ['me@outlook.com'], enabled: true }]
+    if (name === 'list' && i.folder === 'sent')
+      return {
+        mails: [{ id: 's:5', at: 9000, read: true, subject: 'Offer', sender: 'Me <me@outlook.com>', snippet: 'Hi Bo', to: [{ name: 'Bo', email: 'bo@b.io' }, { name: '', email: '' }] }],
+        next: '25',
+        unread: null
+      }
+    if (name === 'list') return { mails: [], next: null, unread: 0 }
+    if (name === 'get') return { source: raw, read: true, at: 9000 }
+    return true
+  })
+  try {
+    const worker = await mountWorker(main, { host: mockHost() })
+    await worker.request('applemail.add', { name: 'Outlook', email: 'me@outlook.com' })
+    const sent = await worker.request('sent.load', {})
+    const row = sent.boxes[0].mails[0]
+    assert.deepEqual([row.id, row.unread, row.to], ['s:5', false, [{ name: 'Bo', email: 'bo@b.io' }]])
+    const opened = await worker.request('mail.open', { accountId: 'applemail:me@outlook.com', id: 's:5' })
+    assert.equal(opened.mail.text, 'Hi Bo')
+    assert.equal(runs.find((r) => r.script === 'get')?.input.id, 's:5')
+    await worker.request('sent.more', { accountId: 'applemail:me@outlook.com' })
+    assert.equal(runs.filter((r) => r.script === 'list' && r.input.folder === 'sent').pop()?.input.offset, 25)
+  } finally {
+    main.useAppleMailRunner(null)
+  }
 })

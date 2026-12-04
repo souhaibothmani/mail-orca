@@ -1400,3 +1400,19 @@ h2.sec .num,
 .have {
   margin: 8px 0;
 }
+
+/* ---------- Sent ---------- */
+
+.bar > .icon-btn.on {
+  background: var(--hover);
+  color: var(--fg);
+}
+
+.folder-chip {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--fg);
+  font-size: 11px;
+}

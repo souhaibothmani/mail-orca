@@ -17,6 +17,8 @@ export interface MailApi {
   /** First page (cursor null) or the next one. `known` lets Gmail skip mails it already has. */
   list(cursor: string | null, known: Map<string, MailSummary>): Promise<Page>
   unread(): Promise<number | null>
+  /** A page of the Sent folder, newest first; each row also has its `to`. */
+  listSent(cursor: string | null): Promise<Page>
   /**
    * One mail in full. `raw`, when given, is what the provider needs later for the mail's files and
    * images; the worker keeps it with the opened mail and passes it back, so the mail is not read again.
@@ -91,7 +93,9 @@ const header = (m: GMessage, name: string) =>
 
 function gmailSummary(accountId: string, m: GMessage): MailSummary {
   const from = parseAddresses(header(m, 'From'))[0] ?? { name: '', email: '' }
+  const to = header(m, 'To')
   return {
+    ...(to !== null ? { to: parseAddresses(to) } : {}),
     accountId,
     id: m.id,
     threadId: m.threadId,
@@ -178,6 +182,22 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
         return gmailSummary(accountId, await meta(id))
       })
       return { mails, next: page.nextPageToken ?? null }
+    },
+    async listSent(cursor) {
+      const page = await http<{ messages?: { id: string }[]; nextPageToken?: string }>(
+        'GET',
+        `${GMAIL}/messages?labelIds=SENT&maxResults=${PAGE_SIZE}${cursor ? `&pageToken=${encodeURIComponent(cursor)}` : ''}`
+      )
+      const mails = await pool((page.messages ?? []).map((m) => m.id), 8, async (id) =>
+        http<GMessage>(
+          'GET',
+          `${GMAIL}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&fields=id,threadId,labelIds,snippet,internalDate,payload(mimeType,headers)`
+        )
+          .then((m) => gmailSummary(accountId, m))
+          // A mail deleted between the list and the read is skipped, not the whole page.
+          .catch(() => null)
+      )
+      return { mails: mails.filter((m): m is MailSummary => m !== null), next: page.nextPageToken ?? null }
     },
     async unread() {
       const label = await http<{ messagesUnread?: number }>('GET', `${GMAIL}/labels/INBOX`)
@@ -280,6 +300,7 @@ type GraphMessage = {
   bodyPreview?: string
   body?: { contentType?: string; content?: string }
   receivedDateTime?: string
+  sentDateTime?: string
   isRead?: boolean
   hasAttachments?: boolean
   internetMessageId?: string
@@ -299,13 +320,14 @@ const FILE_FIELDS = 'id,name,size,isInline,contentType'
 
 function outlookSummary(accountId: string, m: GraphMessage): MailSummary {
   return {
+    ...(m.toRecipients ? { to: m.toRecipients.map(person) } : {}),
     accountId,
     id: m.id,
     threadId: m.conversationId ?? m.id,
     from: person(m.from ?? m.sender),
     subject: m.subject ?? '',
     snippet: m.bodyPreview ?? '',
-    date: Date.parse(m.receivedDateTime ?? '') || 0,
+    date: Date.parse(m.receivedDateTime ?? m.sentDateTime ?? '') || 0,
     unread: m.isRead === false,
     attachments: m.hasAttachments === true
   }
@@ -340,6 +362,14 @@ export function outlook(accountId: string, http: Http): MailApi {
         cursor && cursor.startsWith('https://graph.microsoft.com/')
           ? cursor
           : `${GRAPH}/mailFolders/inbox/messages?$top=${PAGE_SIZE}&$select=${SUMMARY_FIELDS}&$orderby=receivedDateTime%20desc`
+      const page = await http<{ value?: GraphMessage[]; '@odata.nextLink'?: string }>('GET', url)
+      return { mails: (page.value ?? []).map((m) => outlookSummary(accountId, m)), next: page['@odata.nextLink'] ?? null }
+    },
+    async listSent(cursor) {
+      const url =
+        cursor && cursor.startsWith('https://graph.microsoft.com/')
+          ? cursor
+          : `${GRAPH}/mailFolders/sentitems/messages?$top=${PAGE_SIZE}&$select=${SUMMARY_FIELDS},toRecipients,sentDateTime&$orderby=sentDateTime%20desc`
       const page = await http<{ value?: GraphMessage[]; '@odata.nextLink'?: string }>('GET', url)
       return { mails: (page.value ?? []).map((m) => outlookSummary(accountId, m)), next: page['@odata.nextLink'] ?? null }
     },
@@ -524,7 +554,7 @@ export function zohoSearchKey(query: string): string | null {
 }
 
 /** Each Zoho mailbox's Inbox folder id, read once (a failure is tried again later). */
-const zohoInbox = new Map<string, Promise<string>>()
+const zohoFolders = new Map<string, Promise<{ inbox: string; sent: string | null }>>()
 /** The last raw message read, per mailbox: opening, its images and its files read it once. */
 const zohoRaw = new Map<string, { id: string; at: number; raw: Promise<string> }>()
 const RAW_KEPT_MS = 2 * 60_000
@@ -533,19 +563,22 @@ export function zoho(accountId: string, zohoAccountId: string, region: string, m
   const base = `${zohoMailHost(region)}/api/accounts/${encodeURIComponent(zohoAccountId)}`
   const data = async <T>(method: string, url: string, body?: unknown, timeoutMs?: number) =>
     (await http<ZEnvelope<T>>(method, url, body, undefined, timeoutMs))?.data
-  const inbox = () => {
-    let id = zohoInbox.get(accountId)
-    if (!id) {
-      id = data<{ folderId?: string | number; folderType?: string }[]>('GET', `${base}/folders`).then((list) => {
-        const found = (list ?? []).find((f) => f.folderType === 'Inbox')?.folderId
+  const folders = () => {
+    let ids = zohoFolders.get(accountId)
+    if (!ids) {
+      ids = data<{ folderId?: string | number; folderType?: string }[]>('GET', `${base}/folders`).then((list) => {
+        const of = (type: string) => (list ?? []).find((f) => f.folderType === type)?.folderId
+        const found = of('Inbox')
         if (!found) throw fail('action_failed', 'Zoho Mail did not name an Inbox folder.')
-        return String(found)
+        const sent = of('Sent')
+        return { inbox: String(found), sent: sent ? String(sent) : null }
       })
-      id.catch(() => zohoInbox.delete(accountId))
-      zohoInbox.set(accountId, id)
+      ids.catch(() => zohoFolders.delete(accountId))
+      zohoFolders.set(accountId, ids)
     }
-    return id
+    return ids
   }
+  const inbox = () => folders().then((f) => f.inbox)
   /** A change to one mail: the id goes in as a number, as Zoho reads it (a string would round it). */
   const update = (mode: string, id: string) =>
     http('PUT', `${base}/updatemessage`, `{"mode":${JSON.stringify(mode)},"messageId":[${zohoIds(id).message}]}`).then(() => undefined)
@@ -575,6 +608,18 @@ export function zoho(accountId: string, zohoAccountId: string, region: string, m
       const start = cursor && /^\d+$/.test(cursor) ? Number(cursor) : 1
       const rows = (await data<ZMail[]>('GET', `${base}/messages/view?folderId=${folder}&start=${start}&limit=${PAGE_SIZE}`)) ?? []
       const mails = rows.map((m) => zohoSummary(accountId, m)).filter((m): m is MailSummary => m !== null)
+      return { mails, next: rows.length >= PAGE_SIZE ? String(start + PAGE_SIZE) : null }
+    },
+    async listSent(cursor) {
+      const folder = (await folders()).sent
+      if (!folder) throw fail('action_failed', 'Zoho Mail did not name a Sent folder.')
+      const start = cursor && /^\d+$/.test(cursor) ? Number(cursor) : 1
+      const rows = (await data<ZMail[]>('GET', `${base}/messages/view?folderId=${folder}&start=${start}&limit=${PAGE_SIZE}`)) ?? []
+      // Who it went to: only here, not on Inbox rows (they are kept and sent to the panel often).
+      const mails = rows.flatMap((m) => {
+        const row = zohoSummary(accountId, m)
+        return row ? [{ ...row, to: zohoPeople(m.toAddress) }] : []
+      })
       return { mails, next: rows.length >= PAGE_SIZE ? String(start + PAGE_SIZE) : null }
     },
     async unread() {
