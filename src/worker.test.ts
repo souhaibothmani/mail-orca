@@ -13,6 +13,10 @@ const idToken = (claims: object) => `x.${toBase64Url(JSON.stringify(claims))}.y`
 /** A small Gmail + Outlook. Access tokens: "ga-N" / "ma-N"; refresh tokens: "gr" / "mr-N". */
 function fakeMail(options: { gmailRevoked?: boolean } = {}) {
   const calls: Call[] = []
+  /** A Gmail mail's text other than "Body of <id>" (e.g. a very long one). */
+  const bodies = new Map<string, string>()
+  /** Gmail's inbox in pages of one mail. */
+  const paged = { on: false }
   let issued = 0
   const expired = new Set<string>()
   const gmail = [
@@ -95,8 +99,13 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
         return json({
           messages: gmail.filter((m) => m.labelIds.includes('INBOX') && m.labelIds.includes('UNREAD')).map((m) => ({ id: m.id }))
         })
-      if (path.startsWith('/messages?labelIds=INBOX'))
-        return json({ messages: gmail.filter((m) => m.labelIds.includes('INBOX')).map((m) => ({ id: m.id, threadId: m.threadId })) })
+      if (path.startsWith('/messages?labelIds=INBOX')) {
+        const rows = gmail.filter((m) => m.labelIds.includes('INBOX')).map((m) => ({ id: m.id, threadId: m.threadId }))
+        // Paged (one mail per page) when a test asks: the page token is the index of the next mail.
+        if (!paged.on) return json({ messages: rows })
+        const at = Number(/pageToken=(\d+)/.exec(path)?.[1] ?? 0)
+        return json({ messages: rows.slice(at, at + 1), ...(at + 1 < rows.length ? { nextPageToken: String(at + 1) } : {}) })
+      }
       if (path === '/labels/INBOX') return json({ messagesUnread: gmail.filter((m) => m.labelIds.includes('UNREAD')).length })
       const one = /^\/messages\/([^/?]+)(\?format=(\w+).*)?$/.exec(path)
       if (one && method === 'GET') {
@@ -134,7 +143,7 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
           labelIds: m.labelIds,
           snippet: m.snippet,
           internalDate: m.internalDate,
-          payload: { mimeType: 'text/plain', headers, body: { data: toBase64Url(`Body of ${m.id}`) } }
+          payload: { mimeType: 'text/plain', headers, body: { data: toBase64Url(bodies.get(m.id) ?? `Body of ${m.id}`) } }
         })
       }
       if (path === '/messages/g1/attachments/att-logo') return json({ data: '_9j_4A' }) // ff d8 ff e0: a JPEG start, base64url as Gmail sends it
@@ -181,7 +190,16 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
           return json({
             ...m,
             toRecipients: [{ emailAddress: { address: 'me@outlook.com' } }],
-            body: { contentType: 'html', content: '<p>Hi</p>' }
+            body: { contentType: 'html', content: '<p>Hi</p>' },
+            // The attachment list comes in the same call when it is asked for.
+            ...(url.includes('$expand=attachments(')
+              ? {
+                  attachments: [
+                    { id: 'att-0', name: 'a.pdf', size: 10, isInline: false, contentType: 'application/pdf' },
+                    { id: 'att-1', name: 'logo.png', size: 5, isInline: true, contentType: 'image/png' }
+                  ]
+                }
+              : {})
           })
         if (!one[3] && method === 'PATCH') return json(Object.assign(m, body))
         if (one[3] === 'attachments' && url.includes('/attachments/att-0'))
@@ -206,7 +224,7 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
     }
     return new Response('', { status: 404 })
   }) as typeof fetch
-  return { calls, gmail, outlook, expired, realFetch: original, restore: () => (globalThis.fetch = original) }
+  return { calls, gmail, outlook, expired, bodies, paged, realFetch: original, restore: () => (globalThis.fetch = original) }
 }
 
 /** The kept people index, after the worker's delayed write. */
@@ -773,7 +791,8 @@ test('Apple Mail: pick an account, read the inbox, open, archive, reply, and exp
       case 'list': {
         const known = new Set(i.known as string[])
         return {
-          mails: inbox.map((m) => ({ ...m, snippet: known.has(m.id) ? null : m.snippet })),
+          // Rows the worker knows come without subject, sender and text (Mail is not asked for them).
+          mails: inbox.map((m) => (known.has(m.id) ? { ...m, subject: null, sender: null, snippet: null } : m)),
           next: null,
           unread: inbox.filter((m) => !m.read).length
         }
@@ -812,6 +831,7 @@ test('Apple Mail: pick an account, read the inbox, open, archive, reply, and exp
     const again = await worker.request('inbox.load', { fresh: true })
     assert.deepEqual(runs.filter((r) => r.script === 'list').at(-1)?.input.known, ['11', '10'])
     assert.equal(again.boxes[0].mails[0].snippet, 'Ciao, ecco il contratto')
+    assert.deepEqual([again.boxes[0].mails[0].subject, again.boxes[0].mails[0].from.email], ['Contratto', 'ivy@north.test'])
 
     const opened = await worker.request('mail.open', { accountId: 'applemail:me@outlook.com', id: '11' })
     assert.equal(opened.mail.html, '<p>Ciao</p>')
@@ -1157,4 +1177,195 @@ test('Apple Mail search: every word, and only the newest of searches typed quick
   } finally {
     main.useAppleMailRunner(null)
   }
+})
+
+test('opened mails are kept: a second open, a reply and the files read nothing again', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  const g = { accountId: 'gmail:me@gmail.com', id: 'g1' }
+  const fulls = () => api.calls.filter((c) => c.url.includes('/messages/g1?format=full')).length
+  await worker.request('mail.open', g)
+  await worker.request('mail.open', g)
+  await worker.request('mail.replyTo', { ...g, all: false })
+  assert.equal(((await worker.request('mail.file', { ...g, index: 0 })) as { name?: string }).name, 'logo.jpg')
+  assert.match((await worker.request('mail.image', { ...g, src: 'cid:logo@boi' })).data ?? '', /^data:image\/jpeg/)
+  assert.equal(fulls(), 1, 'one read of the mail for open, open again, reply, file and image')
+
+  // Outlook: the attachment list comes with the open; the file needs no second list.
+  const o = { accountId: 'outlook:me@outlook.com', id: 'o1' }
+  assert.deepEqual((await worker.request('mail.open', o)).mail.files, [{ name: 'a.pdf', size: 10 }])
+  assert.ok(api.calls.some((c) => c.url.includes('/messages/o1?') && c.url.includes('$expand=attachments(')))
+  assert.equal(((await worker.request('mail.file', { ...o, index: 0 })) as { name?: string }).name, 'a.pdf')
+  assert.equal(api.calls.filter((c) => c.url.includes('/attachments?')).length, 0, 'no separate attachment list')
+  await worker.deactivate()
+})
+
+test('a kept mail follows its read state, and goes when archived', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  const g = { accountId: 'gmail:me@gmail.com', id: 'g1' }
+  const fulls = () => api.calls.filter((c) => c.url.includes('/messages/g1?format=full')).length
+  const marks = () => api.calls.filter((c) => c.url.endsWith('/messages/g1/modify') && JSON.stringify(c.body).includes('removeLabelIds":["UNREAD')).length
+  await worker.request('mail.open', g)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(marks(), 1)
+  // Marked unread again: the next open (from the kept copy) marks it read again.
+  await worker.request('mail.setRead', { ...g, read: false })
+  const again = await worker.request('mail.open', g)
+  assert.equal(again.mail.unread, false)
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(marks(), 2)
+  assert.equal(fulls(), 1)
+  // Archived: the kept copy goes, and an open reads the mail again.
+  await worker.request('mail.archive', g)
+  await worker.request('mail.open', g)
+  assert.equal(fulls(), 2)
+  await worker.deactivate()
+})
+
+test('a body over one answer comes in pieces', async () => {
+  const { api, worker } = await ready()
+  const long = 'Long line of text. '.repeat(40_000)
+  api.bodies.set('g2', long)
+  const g = { accountId: 'gmail:me@gmail.com', id: 'g2' }
+  const opened = await worker.request('mail.open', g)
+  assert.equal(opened.mail.text, '')
+  assert.deepEqual(opened.body, { field: 'text', pieces: Math.ceil(long.length / 250_000) })
+  let joined = ''
+  for (let index = 0; index < (opened.body?.pieces ?? 0); index++) joined += (await worker.request('mail.bodyPiece', { ...g, field: 'text', index })).piece ?? ''
+  assert.equal(joined, long)
+  assert.equal((await worker.request('mail.bodyPiece', { ...g, field: 'text', index: 99 })).piece, null)
+  await worker.deactivate()
+})
+
+test('unread mails are read ahead without being marked read; the open then reads nothing', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  const before = api.calls.length
+  assert.deepEqual(
+    await worker.request('mail.prefetch', {
+      mails: [
+        { accountId: 'gmail:me@gmail.com', id: 'g1' },
+        { accountId: 'outlook:me@outlook.com', id: 'o1' }
+      ]
+    }),
+    { ok: true }
+  )
+  await new Promise((r) => setTimeout(r, 50))
+  const ahead = api.calls.slice(before)
+  assert.ok(ahead.some((c) => c.url.includes('/messages/g1?format=full')))
+  assert.ok(ahead.some((c) => c.url.includes('/messages/o1?')))
+  assert.ok(!ahead.some((c) => c.method !== 'GET'), 'nothing marked read')
+  const count = api.calls.length
+  await worker.request('mail.open', { accountId: 'gmail:me@gmail.com', id: 'g1' })
+  assert.ok(!api.calls.slice(count).some((c) => c.method === 'GET' && c.url.includes('/messages/g1')), 'opened from the copy read ahead')
+  await new Promise((r) => setTimeout(r, 10))
+  assert.ok(api.calls.slice(count).some((c) => c.url.endsWith('/messages/g1/modify')), 'the open still marks it read')
+  await worker.deactivate()
+})
+
+test('read ahead stops at "too many calls"', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  const real = globalThis.fetch
+  let full = 0
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (!String(input).includes('format=full')) return real(input, init)
+    full += 1
+    return new Response('', { status: 429 })
+  }) as typeof fetch
+  try {
+    api.gmail.unshift({ id: 'g3', threadId: 'gt3', labelIds: ['INBOX', 'UNREAD'], snippet: 'x', internalDate: '4000', from: 'z@z.io', subject: 'X' })
+    api.gmail.unshift({ id: 'g4', threadId: 'gt4', labelIds: ['INBOX', 'UNREAD'], snippet: 'y', internalDate: '5000', from: 'z@z.io', subject: 'Y' })
+    const mails = ['g1', 'g2', 'g3', 'g4'].map((id) => ({ accountId: 'gmail:me@gmail.com', id }))
+    await worker.request('mail.prefetch', { mails })
+    await new Promise((r) => setTimeout(r, 50))
+    // Two at once: both get 429, and the other two are not asked.
+    assert.equal(full, 2)
+    await worker.request('mail.prefetch', { mails })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(full, 2, 'paused after the 429')
+  } finally {
+    globalThis.fetch = real
+  }
+  await worker.deactivate()
+})
+
+test('the panel gets only "unchanged" when it already has the copy', async () => {
+  const { worker } = await ready()
+  const data = await worker.request('inbox.load', { fresh: true })
+  assert.deepEqual(await worker.request('inbox.load', { since: data.loadedAt }), { boxes: [], loadedAt: data.loadedAt, unchanged: true })
+  const whole = await worker.request('inbox.load', { since: data.loadedAt - 1 })
+  assert.equal(whole.unchanged, undefined)
+  assert.equal(whole.boxes.length, 2)
+  // A reload makes a new copy: it is sent whole.
+  await new Promise((r) => setTimeout(r, 2))
+  const fresh = await worker.request('inbox.load', { fresh: true, since: data.loadedAt })
+  assert.equal(fresh.unchanged, undefined)
+  assert.ok(fresh.boxes.length > 0)
+  await worker.deactivate()
+})
+
+test('a mail archived while it is read is not kept; a removed mailbox leaves no kept mails', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  const real = globalThis.fetch
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (String(input).includes('/messages/g1?format=full')) await new Promise((r) => setTimeout(r, 100))
+    return real(input, init)
+  }) as typeof fetch
+  const g = { accountId: 'gmail:me@gmail.com', id: 'g1' }
+  const fulls = () => api.calls.filter((c) => c.url.includes('/messages/g1?format=full')).length
+  try {
+    const open = worker.request('mail.open', g)
+    await new Promise((r) => setTimeout(r, 10))
+    await worker.request('mail.archive', g)
+    await open
+  } finally {
+    globalThis.fetch = real
+  }
+  await worker.request('mail.open', g)
+  assert.equal(fulls(), 2, 'read again: the first read was not kept')
+
+  const o = { accountId: 'outlook:me@outlook.com', id: 'o1' }
+  await worker.request('mail.open', o)
+  await worker.request('account.remove', { accountId: o.accountId })
+  await connect(worker, 'outlook')
+  const gets = () => api.calls.filter((c) => c.url.includes('/messages/o1?')).length
+  const was = gets()
+  await worker.request('mail.open', o)
+  assert.equal(gets(), was + 1, 'read again after the mailbox came back')
+  await worker.deactivate()
+})
+
+test('the kept inbox is written at most every 2 s, and the last change when the worker stops', async () => {
+  const { host, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  await new Promise((r) => setTimeout(r, 10))
+  const ids = () => ((host.data().storage.inbox as { boxes: { mails: { id: string }[] }[] }).boxes.flatMap((b) => b.mails.map((m) => m.id)))
+  assert.ok(ids().includes('g2'))
+  await worker.request('mail.archive', { accountId: 'gmail:me@gmail.com', id: 'g2' })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.ok(ids().includes('g2'), 'not written again at once')
+  await worker.deactivate()
+  assert.ok(!ids().includes('g2'), 'written when the worker stops')
+})
+
+test('older mail: only the mailbox that grew comes back, its kept rows are not read again', async () => {
+  const { api, worker } = await ready()
+  // The reload the sign-in started ends first: it reads the whole inbox.
+  await worker.request('inbox.load', { fresh: true })
+  api.paged.on = true
+  const first = await worker.request('inbox.load', { fresh: true })
+  const gmailBox = first.boxes.find((b) => b.accountId === 'gmail:me@gmail.com')
+  assert.deepEqual(gmailBox?.mails.map((m) => m.id), ['g1'])
+  assert.equal(gmailBox?.next, '1')
+  const before = api.calls.length
+  const more = await worker.request('inbox.more', { accountId: 'gmail:me@gmail.com' })
+  assert.equal(more.only, 'gmail:me@gmail.com')
+  assert.deepEqual(more.boxes.map((b) => b.accountId), ['gmail:me@gmail.com'])
+  assert.deepEqual(more.boxes[0].mails.map((m) => m.id), ['g1', 'g2'])
+  assert.equal(more.boxes[0].next, null)
+  assert.ok(!api.calls.slice(before).some((c) => /\/messages\/g1\?/.test(c.url)), 'the kept row is not read again')
+  await worker.deactivate()
 })

@@ -57,8 +57,10 @@ const handlers = {}
 window.__sent = []
 const answers = {
   'accounts.list': () => state,
-  'inbox.load': () => data,
+  'inbox.load': (r) => (r && r.since === data.loadedAt ? { boxes: [], loadedAt: data.loadedAt, unchanged: true } : data),
   'inbox.more': () => data,
+  'mail.prefetch': () => ({ ok: true }),
+  'mail.bodyPiece': () => ({ piece: null }),
   'mail.open': (r) => ({ mail: full(data.boxes.flatMap((b) => b.mails).find((x) => x.id === r.id)) }),
   'mail.archive': () => ({ ok: true }),
   'mail.setRead': () => ({ ok: true }),

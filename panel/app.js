@@ -202,12 +202,50 @@ async function loadState() {
   render()
 }
 
-async function load(fresh = false, quiet = false) {
-  const answer = await run(() => request('inbox.load', { fresh }), quiet)
+/**
+ * `whole`: the worker's copy even when its loadedAt is the same as ours (it changed without a
+ * reload: a mailbox removed, an undo after a failure). Else the worker answers "unchanged".
+ */
+async function load(fresh = false, quiet = false, whole = false) {
+  const answer = await run(() => request('inbox.load', whole ? { fresh } : { fresh, since: S.data?.loadedAt }), quiet)
   // loadedAt 0: the worker had nothing yet and is still loading; keep the skeleton, not "Inbox zero".
-  if (answer && !(answer.loadedAt === 0 && !answer.boxes.length)) S.data = answer
+  if (answer && !answer.unchanged && !(answer.loadedAt === 0 && !answer.boxes.length)) {
+    S.data = answer
+    prefetch()
+  }
   render()
 }
+
+/**
+ * The newest unread mails of this view are read ahead by the worker, so they open at once. Only
+ * while the panel is shown, and Gmail and Outlook only (the worker checks too).
+ */
+const PREFETCH_COUNT = 5
+function prefetch() {
+  if (document.visibilityState !== 'visible' || !S.data) return
+  const mails = mailsOf(S.data, S.view)
+    .filter((m) => m.unread)
+    .slice(0, PREFETCH_COUNT)
+    .filter((m) => /^(gmail|outlook)$/.test(accountOf(m.accountId)?.provider ?? '') && !bodies.has(mailKey(m)))
+    .map((m) => ({ accountId: m.accountId, id: m.id }))
+  if (mails.length) request('mail.prefetch', { mails }).catch(() => undefined)
+}
+
+/**
+ * Mails opened lately, with their built body: opening one again shows it at once, its images
+ * already there (none asked again). Its own images go on loading while it is kept.
+ */
+const BODIES_KEPT = 5
+const bodies = new Map()
+const mailKey = (m) => `${m.accountId}\n${m.id}`
+function keepBody(mail, el) {
+  const k = mailKey(mail)
+  bodies.delete(k)
+  bodies.set(k, { mail, el })
+  while (bodies.size > BODIES_KEPT) bodies.delete(bodies.keys().next().value)
+}
+/** A body still shown or kept: its images are still wanted. */
+const alive = (el) => S.bodyEl === el || [...bodies.values()].some((b) => b.el === el)
 
 /** A change the worker announced (or this panel made): rows and counts follow at once. */
 function applyChange({ accountId, id, archived, unread }) {
@@ -236,6 +274,7 @@ function applyChange({ accountId, id, archived, unread }) {
       return { ...b, mails, unread: count }
     })
   }
+  if (archived) bodies.delete(mailKey({ accountId, id }))
   render()
 }
 
@@ -244,29 +283,59 @@ async function archive(mail) {
   const ok = await run(() => request('mail.archive', { accountId: mail.accountId, id: mail.id }))
   if (ok) notify('Archived')
   // Put the row back the way the worker has it.
-  else if (lastCode !== 'conflict') void load(false, true)
+  else if (lastCode !== 'conflict') void load(false, true, true)
 }
 
 async function setRead(mail, read) {
   applyChange({ accountId: mail.accountId, id: mail.id, unread: !read })
   const ok = await run(() => request('mail.setRead', { accountId: mail.accountId, id: mail.id, read }))
-  if (!ok) void load(false, true)
+  if (!ok) void load(false, true, true)
+}
+
+/** A mail's body too big for one answer, joined from its pieces; null when a piece went missing. */
+async function bodyPieces(ref, body) {
+  let joined = ''
+  for (let index = 0; index < body.pieces; index++) {
+    const p = await request('mail.bodyPiece', { ...ref, field: body.field, index })
+    if (p.piece == null) return null
+    joined += p.piece
+  }
+  return joined
+}
+
+/** mail.open, with a big body joined from its pieces (asked once more if the worker let it go). */
+async function openRequest(ref) {
+  for (let n = 0; ; n++) {
+    const a = await request('mail.open', ref)
+    if (!a.body) return a
+    const joined = await bodyPieces(ref, a.body)
+    if (joined !== null) return { mail: { ...a.mail, [a.body.field]: joined } }
+    // Left meanwhile: nothing to say on the screen now shown.
+    if (S.mail?.id !== ref.id) return undefined
+    if (n) throw new Error('This mail did not arrive whole. Try again.')
+  }
 }
 
 async function openMail(row) {
-  S.mail = { ...row, to: [], cc: [], replyTo: [], html: null, text: null, files: [] }
-  S.bodyEl = null
-  S.mailLoading = true
+  // Opened lately: shown at once from its kept body; the worker is still asked (it marks it read).
+  const had = bodies.get(mailKey(row))
+  S.mail = had ? { ...had.mail, unread: false } : { ...row, to: [], cc: [], replyTo: [], html: null, text: null, files: [] }
+  S.bodyEl = had ? had.el : null
+  S.mailLoading = !had
   go('mail')
   if (row.unread) applyChange({ accountId: row.accountId, id: row.id, unread: false })
-  const answer = await run(() => request('mail.open', { accountId: row.accountId, id: row.id }))
+  // The row's read state goes along: a mail found by the search may not be in the worker's rows.
+  const answer = await run(() => openRequest({ accountId: row.accountId, id: row.id, unread: !!row.unread }))
   // The person may have left or opened another mail meanwhile.
   if (S.mail?.id !== row.id) return
   S.mailLoading = false
   if (answer) {
     S.mail = answer.mail
-    S.bodyEl = buildBody(answer.mail)
+    const kept = bodies.get(mailKey(row))
+    if (!kept) S.bodyEl = buildBody(answer.mail)
+    keepBody(answer.mail, kept ? kept.el : S.bodyEl)
   } else if (lastCode === 'conflict') {
+    bodies.delete(mailKey(row))
     go('inbox')
     return
   }
@@ -280,7 +349,13 @@ async function loadMore() {
     const boxes = S.data.boxes.filter((b) => b.next && (S.view === ALL || b.accountId === S.view))
     for (const b of boxes) {
       const answer = await run(() => request('inbox.more', { accountId: b.accountId }))
-      if (answer) S.data = answer
+      if (!answer) continue
+      // Only that mailbox came: it takes its place in our copy.
+      if (answer.only && S.data) {
+        const box = answer.boxes[0]
+        const has = S.data.boxes.some((x) => x.accountId === answer.only)
+        S.data = { ...S.data, boxes: has ? S.data.boxes.map((x) => (x.accountId === answer.only ? box : x)) : [...S.data.boxes, box] }
+      } else S.data = answer
     }
   } finally {
     S.loadingMore = false
@@ -504,16 +579,17 @@ function onMailLink(href) {
 
 /**
  * Web and cid: images of a mail: the worker fetches them (the panel frame has no network). Once
- * another mail is open, this one's images are no longer asked for; Reply and back keeps them.
+ * the mail is neither shown nor kept (see bodies), its images are no longer asked for; images on
+ * their way when it is left still land, so it shows whole when opened again.
  */
 function buildBody(mail) {
   const el = mailBody(mail, onMailLink, (src) =>
-    S.bodyEl !== el
+    !alive(el)
       ? Promise.resolve(null)
       : request('mail.image', { accountId: mail.accountId, id: mail.id, src })
           // Still downloading when its answer was due: asked once more (a "no" is final).
           .then(async (a) =>
-            !a.later || S.bodyEl !== el
+            !a.later || !alive(el)
               ? a
               : (await new Promise((r) => setTimeout(r, 2000)), request('mail.image', { accountId: mail.accountId, id: mail.id, src }))
           )
@@ -524,7 +600,7 @@ function buildBody(mail) {
             const pieces = async (n) => {
               let data = ''
               for (let index = 0; index < n; index++) {
-                if (S.bodyEl !== el) return null
+                if (!alive(el)) return null
                 const p = await request('mail.imagePiece', { accountId: mail.accountId, id: mail.id, src, index })
                 if (!p.piece) return undefined
                 data += p.piece
@@ -1515,18 +1591,54 @@ const PICTURE = /\.(png|jpe?g|gif|webp|bmp|avif)$/i
 const fileState = new Map()
 const fileKey = (m, i) => `${m.accountId}/${m.id}/${i}`
 /** What the panel holds of downloaded files, at most (characters of base64 and data: URLs). */
-const FILE_HOLD_CHARS = 120 * 1024 * 1024
+const FILE_HOLD_CHARS = 30 * 1024 * 1024
+
+/** How far past the visible part (in screens) pictures and mail images start to load. */
+const NEAR_SCREENS = 2
+/** Pictures that load by themselves, by file key: drawn this render, started by autoFiles. */
+const autoLoads = new Map()
+
+/** Starts the pictures drawn near the screen; the others wait until a scroll brings them near. */
+function autoFiles() {
+  const h = window.innerHeight || 800
+  for (const el of root.querySelectorAll('[data-auto]')) {
+    const r = el.getBoundingClientRect()
+    if (r.top > h * (1 + NEAR_SCREENS) || r.bottom < -h * NEAR_SCREENS) continue
+    const start = autoLoads.get(el.dataset.auto)
+    el.removeAttribute('data-auto')
+    if (start) void start()
+  }
+}
+
+// The page scrolls inside the panel, not the window: listen in the capture phase. Once a frame.
+let autoFrame = 0
+document.addEventListener(
+  'scroll',
+  () => {
+    if (autoFrame || !root.querySelector('[data-auto]')) return
+    autoFrame = requestAnimationFrame(() => {
+      autoFrame = 0
+      autoFiles()
+    })
+  },
+  { capture: true, passive: true }
+)
 
 /** Lets go of files of other mails first, oldest first, never one still loading. */
 function trimFileState(keepMail) {
   const size = (e) => (e.b64?.length ?? 0) + (e.url?.length ?? 0)
+  // Files let go of other mails are forgotten: when that mail opens again, they load by themselves.
+  for (const [k, e] of fileState) if (e.state === 'dropped' && e.mail !== keepMail) fileState.delete(k)
   let total = [...fileState.values()].reduce((a, e) => a + size(e), 0)
   for (const pass of [false, true])
     for (const [k, e] of fileState) {
       if (total <= FILE_HOLD_CHARS) return
       if (e.state === 'loading' || (!pass && e.mail === keepMail)) continue
-      fileState.delete(k)
       total -= size(e)
+      // A file of the open mail stays as "let go": it loads again on a click, never by itself,
+      // or its pictures would push each other out in a loop.
+      if (pass) fileState.set(k, { state: 'dropped', mail: e.mail })
+      else fileState.delete(k)
     }
 }
 
@@ -1566,6 +1678,8 @@ function loadFile(m, i) {
   const had = fileState.get(key)
   if (had && (had.state === 'loading' || had.state === 'ready')) return had.done ?? Promise.resolve(had)
   const entry = { state: 'loading', mail: `${m.accountId}/${m.id}` }
+  // Taken out first: a file loaded again counts as the newest, not where it was let go.
+  fileState.delete(key)
   fileState.set(key, entry)
   entry.done = new Promise((resolve) =>
     fileQueue.push(async () => {
@@ -1643,8 +1757,9 @@ async function saveFile(m, f, i) {
 function attachment(m, f, i) {
   const e = fileState.get(fileKey(m, i))
   const picture = PICTURE.test(f.name) && f.size <= FILE_MAX
-  // After this render: loading redraws, and a redraw inside a redraw would show an older card.
-  if (picture && !e && f.size <= AUTO_FILE_BYTES) queueMicrotask(() => void loadFile(m, i))
+  // Loads when it comes near the screen (see autoFiles), after the render that drew it.
+  const auto = picture && !e && f.size <= AUTO_FILE_BYTES
+  if (auto) autoLoads.set(fileKey(m, i), () => loadFile(m, i))
   const save = h(
     'button',
     { class: 'tile-save', title: `Save ${f.name}`, 'aria-label': `Save ${f.name}`, onclick: () => void saveFile(m, f, i) },
@@ -1674,6 +1789,7 @@ function attachment(m, f, i) {
     {
       class: `file-card${e?.state === 'error' ? ' failed' : ''}`,
       key: `file-${i}`,
+      'data-auto': auto ? fileKey(m, i) : null,
       title: f.size > FILE_MAX ? `${f.name}: too big to open here (over 15 MB)` : `Save ${f.name}`,
       disabled: f.size > FILE_MAX || e?.state === 'loading',
       // A picture not loaded yet loads; anything else (also a "picture" that is not one) saves.
@@ -1740,13 +1856,19 @@ document.addEventListener(
   true
 )
 
+/** Where each inbox view was scrolled when it was left, to come back to the same place. */
+const inboxScroll = {}
+
 function render() {
   const active = document.activeElement
   const key = active && active.dataset ? active.dataset.k : undefined
   const sel = key && 'selectionStart' in active ? [active.selectionStart, active.selectionEnd] : null
   const scroll = root.querySelector('[data-k="body"]')?.scrollTop ?? 0
-  const where = `${S.screen}|${S.screen === 'mail' ? S.mail?.id : ''}`
+  const where = `${S.screen}|${S.screen === 'mail' ? S.mail?.id : S.screen === 'inbox' ? S.view : ''}`
   const same = where === lastScreen
+  // Leaving an inbox view (to a mail, another view, Mailboxes): its place is kept.
+  if (!same && lastScreen.startsWith('inbox|')) inboxScroll[lastScreen.slice(6)] = scroll
+  autoLoads.clear()
   const kept = new Map()
   if (same) for (const el of root.querySelectorAll('[data-keep]')) kept.set(el.dataset.k, el)
   const next = screen()
@@ -1766,7 +1888,9 @@ function render() {
   for (const el of root.querySelectorAll('textarea')) autoGrow(el)
   const body = root.querySelector('[data-k="body"]')
   if (body && same) body.scrollTop = scroll
+  else if (body && S.screen === 'inbox') body.scrollTop = inboxScroll[S.view] ?? 0
   lastScreen = where
+  autoFiles()
   if (key && document.activeElement !== active) {
     const again = root.querySelector(`[data-k="${CSS.escape(key)}"]`)
     if (again && !again.disabled) {
@@ -1792,7 +1916,8 @@ document.addEventListener('click', () => {
 // ---------- start ----------
 
 orca.plugin.on('accounts.changed', () => {
-  void loadState().then(() => load(false, true))
+  // A mailbox gone keeps the same loadedAt: the whole copy is asked for.
+  void loadState().then(() => load(false, true, true))
 })
 orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
   // A hidden panel waits: it asks again when it is shown (poll on visibilitychange). Asking now
@@ -1834,7 +1959,7 @@ orca.plugin.on('mail.failed', ({ action, error, sendId, maybeSent, outgoing }) =
     return
   }
   S.error = `${action === 'archive' ? 'Not archived' : 'Read state not saved'}: ${error}`
-  void load(false, true)
+  void load(false, true, true)
 })
 orca.plugin.on('mail.sent', ({ draft, sendId }) => {
   delete S.sends[sendId]
@@ -1906,10 +2031,12 @@ function poll() {
   if (document.visibilityState !== 'visible' || !accounts().length || busy()) return
   // The answer is the worker's copy: take it when it is newer (the clock may have reloaded some
   // mailboxes while this panel was hidden and did not listen).
-  request('inbox.load', {})
+  // Our loadedAt goes along: the same copy comes back as just "unchanged".
+  request('inbox.load', { since: S.data?.loadedAt })
     .then((answer) => {
-      if (answer && answer.loadedAt !== S.data?.loadedAt && !busy()) {
+      if (answer && !answer.unchanged && answer.loadedAt !== S.data?.loadedAt && !busy()) {
         S.data = answer
+        prefetch()
         render()
       }
     })

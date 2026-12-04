@@ -139,28 +139,79 @@ const SHEET =
 
 /** Images fetched for one mail, at most. */
 const MAX_IMAGES = 80
+/** Images start to load this many screens before they come into view (and stay asked above it). */
+const NEAR_SCREENS = 2
 
 /**
  * Asks for the mail's web and cid: images, 4 at a time, and shows each one that comes back as a
- * safe data:image URL. An image that does not come is hidden, as before.
+ * safe data:image URL. An image that does not come is hidden, as before. Only images near the
+ * screen are asked for: a long newsletter does not fetch what nobody scrolls to.
+ *
+ * The mail scrolls inside the panel, not the window, so an IntersectionObserver's rootMargin
+ * cannot reach below the panel's edge: an observer on the whole mail says when it is on screen,
+ * and while it is, each scroll measures the images still waiting.
  */
-function loadImages(sheet, loadImage) {
-  const waiting = [...sheet.querySelectorAll('img[data-src]')]
-  for (const img of waiting.slice(MAX_IMAGES)) img.className = 'no-img'
-  const queue = waiting.slice(0, MAX_IMAGES)
-  const next = async () => {
-    for (let img = queue.shift(); img; img = queue.shift()) {
-      const data = await loadImage(img.dataset.src).catch(() => null)
-      const ok = data && safeImage(data)
-      if (ok) img.setAttribute('src', ok)
-      else img.className = 'no-img'
-      delete img.dataset.src
+function loadImages(box, sheet, loadImage) {
+  const all = [...sheet.querySelectorAll('img[data-src]')]
+  for (const img of all.slice(MAX_IMAGES)) img.className = 'no-img'
+  const waiting = new Set(all.slice(0, MAX_IMAGES))
+  const queue = []
+  let running = 0
+  let frame = 0
+  const pump = () => {
+    while (running < 4 && queue.length) {
+      const img = queue.shift()
+      running++
+      loadImage(img.dataset.src)
+        .catch(() => null)
+        .then((data) => {
+          const ok = data && safeImage(data)
+          if (ok) img.setAttribute('src', ok)
+          else img.className = 'no-img'
+          delete img.dataset.src
+          running--
+          pump()
+          // A picture that came moves the ones below it: measure again.
+          check()
+        })
     }
   }
-  // One tick later: the caller first keeps the element it gets back, and the loader may check it.
-  queueMicrotask(() => {
-    for (let i = 0; i < 4; i++) void next()
+  /** Moves the waiting images near the screen to the queue, in the order of the mail. */
+  const check = () => {
+    if (!waiting.size || !box.isConnected) return
+    const h = window.innerHeight || 800
+    for (const img of waiting) {
+      const r = img.getBoundingClientRect()
+      if (r.top > h * (1 + NEAR_SCREENS) || r.bottom < -h * NEAR_SCREENS) continue
+      waiting.delete(img)
+      queue.push(img)
+    }
+    pump()
+    if (!waiting.size) stop()
+  }
+  const onScroll = () => {
+    if (frame) return
+    frame = requestAnimationFrame(() => {
+      frame = 0
+      check()
+    })
+  }
+  const listen = (on) => {
+    const how = on ? 'addEventListener' : 'removeEventListener'
+    document[how]('scroll', onScroll, { capture: true, passive: true })
+    window[how]('resize', onScroll)
+  }
+  // Shown or not: scrolls are listened to only while the mail is on screen.
+  const seen = new IntersectionObserver((entries) => {
+    const on = entries[entries.length - 1].isIntersecting
+    listen(on)
+    if (on) check()
   })
+  const stop = () => {
+    seen.disconnect()
+    listen(false)
+  }
+  if (waiting.size) seen.observe(box)
 }
 
 /**
@@ -202,7 +253,7 @@ export function mailBody(mail, onLink, loadImage) {
   sheet.className = 'sheet'
   sheet.append(content)
   root.append(base, own, sheet)
-  if (loadImage) loadImages(sheet, loadImage)
+  if (loadImage) loadImages(box, sheet, loadImage)
   else for (const img of sheet.querySelectorAll('img[data-src]')) img.className = 'no-img'
   root.addEventListener('click', onClick, true)
   box.append(host)

@@ -17,7 +17,11 @@ export interface MailApi {
   /** First page (cursor null) or the next one. `known` lets Gmail skip mails it already has. */
   list(cursor: string | null, known: Map<string, MailSummary>): Promise<Page>
   unread(): Promise<number | null>
-  get(id: string): Promise<MailFull>
+  /**
+   * One mail in full. `raw`, when given, is what the provider needs later for the mail's files and
+   * images; the worker keeps it with the opened mail and passes it back, so the mail is not read again.
+   */
+  get(id: string): Promise<MailFull & { raw?: unknown }>
   setRead(id: string, read: boolean): Promise<void>
   archive(id: string): Promise<void>
   send(mail: Send, draft: boolean): Promise<void>
@@ -29,12 +33,12 @@ export interface MailApi {
    * The images inside a mail, by Content-ID (no < >), each at most `cap` bytes and all together
    * at most INLINE_IMAGE_BYTES; fetched together, once per mail, as a newsletter may hold many.
    */
-  inlineImages(id: string, cap: number): Promise<Record<string, string>>
+  inlineImages(id: string, cap: number, raw?: unknown): Promise<Record<string, string>>
   /**
    * The `index`-th attached file of a mail (the order of `MailFull.files`) as base64, or null when
    * it is not there or bigger than `cap` bytes.
    */
-  attachment(id: string, index: number, cap: number): Promise<{ name: string; type: string; base64: string } | null>
+  attachment(id: string, index: number, cap: number, raw?: unknown): Promise<{ name: string; type: string; base64: string } | null>
 }
 
 /** A Content-ID as compared: no angle brackets, no spaces. */
@@ -123,9 +127,35 @@ export function gmailBody(payload: GPart | undefined): { html: string | null; te
   return { html, text, files, parts }
 }
 
+/** What a Gmail mail keeps for its files and images: the parts only, not the text. */
+type GmailRaw = { files: GPart[]; inline: { cid: string; size: number; data?: string; attachmentId?: string }[] }
+
+const isGmailRaw = (v: unknown): v is GmailRaw => !!v && Array.isArray((v as GmailRaw).files) && Array.isArray((v as GmailRaw).inline)
+
+function gmailRaw(payload: GPart | undefined, parts = gmailBody(payload).parts): GmailRaw {
+  const files = parts.map((p) => ({ filename: p.filename, mimeType: p.mimeType, body: { size: p.body?.size, attachmentId: p.body?.attachmentId } }))
+  const inline: GmailRaw['inline'] = []
+  const walk = (p: GPart | undefined) => {
+    if (!p) return
+    const pid = p.headers?.find((h) => h.name.toLowerCase() === 'content-id')?.value
+    // Any type: some senders mark images application/octet-stream; the bytes decide later.
+    if (pid) inline.push({ cid: cidOf(pid), size: p.body?.size ?? 0, data: p.body?.data, attachmentId: p.body?.attachmentId })
+    for (const c of p.parts ?? []) walk(c)
+  }
+  walk(payload)
+  return { files, inline }
+}
+
 export function gmail(accountId: string, me: Person, http: Http): MailApi {
+  // `fields`: only what a row needs, so each answer is small.
   const meta = (id: string) =>
-    http<GMessage>('GET', `${GMAIL}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`)
+    http<GMessage>(
+      'GET',
+      `${GMAIL}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date&fields=id,threadId,labelIds,snippet,internalDate,payload(mimeType,headers)`
+    )
+  /** The parts of a mail for its files and images: the kept ones, else one read of the mail. */
+  const rawOf = async (id: string, raw: unknown) =>
+    isGmailRaw(raw) ? raw : gmailRaw((await http<GMessage>('GET', `${GMAIL}/messages/${id}?format=full`)).payload)
   const modify = (id: string, body: { addLabelIds?: string[]; removeLabelIds?: string[] }) =>
     http('POST', `${GMAIL}/messages/${id}/modify`, body).then(() => undefined)
 
@@ -173,12 +203,12 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
         text: body.text,
         messageId: header(m, 'Message-ID') ?? header(m, 'Message-Id'),
         references: header(m, 'References'),
-        files: body.files
+        files: body.files,
+        raw: gmailRaw(m.payload, body.parts)
       }
     },
-    async attachment(id, index, cap) {
-      const m = await http<GMessage>('GET', `${GMAIL}/messages/${id}?format=full`)
-      const part = gmailBody(m.payload).parts[index]
+    async attachment(id, index, cap, raw) {
+      const part = (await rawOf(id, raw)).files[index]
       if (!part?.body?.attachmentId || (part.body.size ?? 0) > cap) return null
       const got = await http<{ data?: string }>('GET', `${GMAIL}/messages/${id}/attachments/${part.body.attachmentId}`, undefined, undefined, FILE_CALL_MS)
       if (!got.data) return null
@@ -212,29 +242,20 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
       const hits = await http<{ messages?: { id: string }[] }>('GET', `${GMAIL}/messages?maxResults=6&q=${encodeURIComponent(words)}`)
       // A mail deleted between the search and the read is skipped, not the whole search.
       const heads = await pool((hits.messages ?? []).map((m) => m.id), 6, (id) =>
-        http<GMessage>('GET', `${GMAIL}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc`).catch(() => null)
+        http<GMessage>('GET', `${GMAIL}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&fields=payload(headers)`).catch(
+          () => null
+        )
       )
       return heads.flatMap((m) => (m ? ['From', 'To', 'Cc'].flatMap((h) => parseAddresses(header(m, h))) : []))
     },
-    async inlineImages(id, cap) {
-      const m = await http<GMessage>('GET', `${GMAIL}/messages/${id}?format=full`)
-      const parts: { cid: string; part: GPart }[] = []
-      const walk = (p: GPart | undefined) => {
-        if (!p) return
-        const pid = p.headers?.find((h) => h.name.toLowerCase() === 'content-id')?.value
-        // Any type: some senders mark images application/octet-stream; the bytes decide later.
-        if (pid && (p.body?.size ?? 0) <= cap) parts.push({ cid: cidOf(pid), part: p })
-        for (const c of p.parts ?? []) walk(c)
-      }
-      walk(m.payload)
+    async inlineImages(id, cap, raw) {
       // The first ones, up to the budget of one mail.
       let budget = INLINE_IMAGE_BYTES
-      parts.splice(0, parts.length, ...parts.filter((x) => (budget -= x.part.body?.size ?? 0) >= 0))
+      const parts = (await rawOf(id, raw)).inline.filter((x) => x.size <= cap && (budget -= x.size) >= 0)
       const out: Record<string, string> = {}
-      await pool(parts, 4, async ({ cid, part }) => {
-        let data = part.body?.data
+      await pool(parts, 4, async ({ cid, data, attachmentId }) => {
         // A failure fails the whole read: the worker forgets it and tries again next time.
-        if (!data && part.body?.attachmentId) data = (await http<{ data?: string }>('GET', `${GMAIL}/messages/${id}/attachments/${part.body.attachmentId}`)).data
+        if (!data && attachmentId) data = (await http<{ data?: string }>('GET', `${GMAIL}/messages/${id}/attachments/${attachmentId}`)).data
         if (data) out[cid] = data.replace(/-/g, '+').replace(/_/g, '/')
       })
       return out
@@ -262,12 +283,19 @@ type GraphMessage = {
   isRead?: boolean
   hasAttachments?: boolean
   internetMessageId?: string
+  attachments?: GraphFile[]
 }
+
+/** An attachment as listed: no bytes. Kept with an opened mail, so its files need no second list. */
+type GraphFile = { id: string; name?: string; size?: number; isInline?: boolean; contentType?: string }
+
+const isGraphFiles = (v: unknown): v is GraphFile[] => Array.isArray(v)
 
 const person = (a: GAddress | undefined): Person => ({ name: a?.emailAddress?.name ?? '', email: a?.emailAddress?.address ?? '' })
 const recipients = (people: Person[]) => people.map((p) => ({ emailAddress: { address: p.email, ...(p.name ? { name: p.name } : {}) } }))
 
 const SUMMARY_FIELDS = 'id,conversationId,from,sender,subject,bodyPreview,receivedDateTime,isRead,hasAttachments'
+const FILE_FIELDS = 'id,name,size,isInline,contentType'
 
 function outlookSummary(accountId: string, m: GraphMessage): MailSummary {
   return {
@@ -302,6 +330,9 @@ export function outlook(accountId: string, http: Http): MailApi {
     }
     return ids
   }
+  /** A mail's attachments as listed: the kept list, else one call. */
+  const filesOf = async (id: string, raw: unknown) =>
+    isGraphFiles(raw) ? raw : ((await http<{ value?: GraphFile[] }>('GET', `${msg(id)}/attachments?$select=id,isInline,size`)).value ?? [])
   return {
     async list(cursor) {
       // The next page is a whole URL Graph gives; only Graph's own host is followed.
@@ -327,20 +358,15 @@ export function outlook(accountId: string, http: Http): MailApi {
       return (page.value ?? []).filter((m) => !m.parentFolderId || !skip.has(m.parentFolderId)).map((m) => outlookSummary(accountId, m))
     },
     async get(id) {
+      // The attachment list comes in the same call (no bytes): one call per mail, not two.
       const m = await http<GraphMessage>(
         'GET',
-        `${msg(id)}?$select=${SUMMARY_FIELDS},toRecipients,ccRecipients,replyTo,body,internetMessageId`,
+        `${msg(id)}?$select=${SUMMARY_FIELDS},toRecipients,ccRecipients,replyTo,body,internetMessageId&$expand=attachments($select=${FILE_FIELDS})`,
         undefined,
         { Prefer: 'outlook.body-content-type="html"' }
       )
-      let files: { name: string; size: number }[] = []
-      if (m.hasAttachments) {
-        const a = await http<{ value?: { name?: string; size?: number; isInline?: boolean }[] }>(
-          'GET',
-          `${msg(id)}/attachments?$select=name,size,isInline`
-        )
-        files = (a.value ?? []).filter((f) => !f.isInline).map((f) => ({ name: f.name ?? 'file', size: f.size ?? 0 }))
-      }
+      const listed = m.attachments ?? []
+      const files = m.hasAttachments ? listed.filter((f) => !f.isInline).map((f) => ({ name: f.name ?? 'file', size: f.size ?? 0 })) : []
       const html = m.body?.contentType?.toLowerCase() === 'html' ? (m.body.content ?? '') : null
       return {
         ...outlookSummary(accountId, m),
@@ -351,7 +377,8 @@ export function outlook(accountId: string, http: Http): MailApi {
         text: html === null ? (m.body?.content ?? '') : null,
         messageId: m.internetMessageId ?? null,
         references: null,
-        files
+        files,
+        raw: listed
       }
     },
     setRead: (id, read) => http('PATCH', msg(id), { isRead: read }).then(() => undefined),
@@ -375,24 +402,19 @@ export function outlook(accountId: string, http: Http): MailApi {
       const page = await http<{ value?: GraphMessage[] }>('GET', `${GRAPH}/messages?$search=${q}&$top=15&$select=from,toRecipients,ccRecipients`)
       return (page.value ?? []).flatMap((m) => [person(m.from), ...(m.toRecipients ?? []).map(person), ...(m.ccRecipients ?? []).map(person)])
     },
-    async attachment(id, index, cap) {
+    async attachment(id, index, cap, raw) {
       // The same list and order as `get` (not inline), then the one file read whole.
-      const list = await http<{ value?: { id: string; isInline?: boolean; size?: number }[] }>('GET', `${msg(id)}/attachments?$select=id,isInline,size`)
-      const file = (list.value ?? []).filter((f) => !f.isInline)[index]
+      const file = (await filesOf(id, raw)).filter((f) => !f.isInline)[index]
       if (!file || (file.size ?? 0) > cap * 1.4 + 4096) return null
       const one = await http<{ name?: string; contentType?: string; contentBytes?: string }>('GET', `${msg(id)}/attachments/${encodeURIComponent(file.id)}`, undefined, undefined, FILE_CALL_MS)
       if (!one.contentBytes) return null
       return { name: one.name ?? 'file', type: one.contentType ?? 'application/octet-stream', base64: one.contentBytes }
     },
-    async inlineImages(id, cap) {
+    async inlineImages(id, cap, raw) {
       // contentId and contentBytes belong to fileAttachment: the list selects base fields only,
       // then each small inline attachment is read whole.
-      const list = await http<{ value?: { id: string; isInline?: boolean; size?: number }[] }>(
-        'GET',
-        `${msg(id)}/attachments?$select=id,isInline,size`
-      )
       let budget = INLINE_IMAGE_BYTES * 1.4
-      const small = (list.value ?? []).filter((a) => a.isInline && (a.size ?? 0) <= cap * 1.4 + 2048 && (budget -= a.size ?? 0) >= 0)
+      const small = (await filesOf(id, raw)).filter((a) => a.isInline && (a.size ?? 0) <= cap * 1.4 + 2048 && (budget -= a.size ?? 0) >= 0)
       const out: Record<string, string> = {}
       await pool(small, 4, async (a) => {
         const one = await http<{ contentId?: string; contentBytes?: string }>('GET', `${msg(id)}/attachments/${encodeURIComponent(a.id)}`).catch(() => null)
@@ -567,7 +589,7 @@ export function zoho(accountId: string, zohoAccountId: string, region: string, m
       const p = parseMessage(source)
       const h = p.headers
       const summary = details ? zohoSummary(accountId, { ...details, folderId: folder, messageId: message }) : null
-      const full: MailFull = {
+      const full: MailFull & { raw: string } = {
         accountId,
         id,
         threadId: summary?.threadId ?? message,
@@ -584,7 +606,9 @@ export function zoho(accountId: string, zohoAccountId: string, region: string, m
         text: p.html === null ? (p.text ?? '') : p.text,
         messageId: h['message-id'] ?? null,
         references: h.references ?? null,
-        files: p.files
+        files: p.files,
+        // The source: the worker keeps it for a few mails, for their files and images.
+        raw: source
       }
       return full
     },
@@ -624,17 +648,17 @@ export function zoho(accountId: string, zohoAccountId: string, region: string, m
       const rows = await search(key, 10)
       return rows.flatMap((m) => [...zohoPeople(m.sender && m.fromAddress ? `"${unescapeSnippet(m.sender).replace(/["\\]/g, '')}" <${m.fromAddress}>` : m.fromAddress), ...zohoPeople(m.toAddress), ...zohoPeople(m.ccAddress)])
     },
-    async attachment(id, index, cap) {
-      const p = parseMessage(await raw(id), { files: true })
+    async attachment(id, index, cap, kept) {
+      const p = parseMessage(typeof kept === 'string' ? kept : await raw(id), { files: true })
       const file = p.files[index]
       const bytes = p.fileData?.[index]
       if (!file || !bytes || file.size > cap) return null
       return { name: file.name, type: bytes.type, base64: bytes.base64 }
     },
-    async inlineImages(id, cap) {
+    async inlineImages(id, cap, kept) {
       const out: Record<string, string> = {}
       let budget = INLINE_IMAGE_BYTES
-      for (const [cid, img] of Object.entries(parseMessage(await raw(id), { inline: true }).inline)) if (img.size <= cap && (budget -= img.size) >= 0) out[cid] = img.base64
+      for (const [cid, img] of Object.entries(parseMessage(typeof kept === 'string' ? kept : await raw(id), { inline: true }).inline)) if (img.size <= cap && (budget -= img.size) >= 0) out[cid] = img.base64
       return out
     }
   }

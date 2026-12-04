@@ -26,11 +26,18 @@ declare module 'orca' {
     /** Forgets a mailbox: its token and its kept inbox. */
     'account.remove': { input: { accountId: string }; output: AccountsState }
     /** The inboxes. Answers the kept copy at once; an old one reloads behind it (`inbox.reloaded`). */
-    'inbox.load': { input: { fresh?: boolean }; output: InboxData }
+    /** `since`: the panel's `loadedAt`; when the copy is the same, the answer is only `unchanged` (no rows). */
+    'inbox.load': { input: { fresh?: boolean; since?: number }; output: InboxData & { unchanged?: true } }
     /** The next page of one mailbox's inbox, older than what is shown. */
-    'inbox.more': { input: { accountId: string }; output: InboxData }
+    /** `only`: the answer holds just that mailbox, to put in place of the panel's; else the whole inbox. */
+    'inbox.more': { input: { accountId: string }; output: InboxData & { only?: string } }
     /** One message in full. Marks it read. */
-    'mail.open': { input: MailRef; output: { mail: MailFull } }
+    /** A body over one answer comes empty, with `body`: the panel joins its pieces (`mail.bodyPiece`). */
+    /** `unread`: the panel's row shows it unread, so it is marked read even if the worker's copy says not. */
+    'mail.open': { input: MailRef & { unread?: boolean }; output: { mail: MailFull; body?: { field: 'html' | 'text'; pieces: number } } }
+    'mail.bodyPiece': { input: MailRef & { field: 'html' | 'text'; index: number }; output: { piece: string | null } }
+    /** Reads these unread mails ahead (Gmail and Outlook), so they open at once. Answers at once. */
+    'mail.prefetch': { input: { mails: MailRef[] }; output: { ok: true } }
     'mail.archive': { input: MailRef; output: { ok: true } }
     'mail.setRead': { input: MailRef & { read: boolean }; output: { ok: true } }
     /** A reply's first To, Cc and Subject; `all` also answers everyone else on the mail. */

@@ -26,9 +26,10 @@ function account(name) {
   if (!found.length) throw new Error('NO_ACCOUNT')
   return found[0]
 }
+// Every name in one Apple event, not one event per mailbox (an account can have hundreds).
 function box(acc, re) {
-  const all = acc.mailboxes()
-  for (const b of all) if (re.test(b.name())) return b
+  const names = acc.mailboxes.name()
+  for (let i = 0; i < names.length; i++) if (re.test(names[i])) return acc.mailboxes[i]
   return null
 }
 function inbox(acc) {
@@ -60,7 +61,8 @@ export const SCRIPTS = {
 
   /**
    * A page of the Inbox, newest first. Ids, dates and read state come in three calls for the whole
-   * Inbox; subject and sender per row; the first words of the text only for rows not known yet.
+   * Inbox; subject, sender and the first words of the text only for rows not known yet (the worker
+   * has them for the others).
    */
   list: wrap(`
   const b = inbox(account(input.account))
@@ -71,11 +73,10 @@ export const SCRIPTS = {
   const page = order.slice(input.offset, input.offset + input.size)
   const known = new Set(input.known)
   const mails = page.map(([id, at, read]) => {
+    if (known.has(String(id))) return { id: String(id), at: at, read: read, subject: null, sender: null, snippet: null }
     const m = b.messages.byId(id)
-    let snippet = null
-    if (!known.has(String(id))) {
-      try { snippet = (m.content() || '').replace(/\\s+/g, ' ').trim().slice(0, 200) } catch (e) { snippet = '' }
-    }
+    let snippet = ''
+    try { snippet = (m.content() || '').replace(/\\s+/g, ' ').trim().slice(0, 200) } catch (e) {}
     return { id: String(id), at: at, read: read, subject: m.subject() || '', sender: m.sender() || '', snippet: snippet }
   })
   const end = input.offset + input.size
@@ -222,7 +223,8 @@ export async function listMailAccounts(runner: Runner): Promise<MailAccountInfo[
 /** The search running for each Apple Mail mailbox, and the newest one asked. */
 const searches = new Map<string, { running: Promise<unknown> | null; latest: number }>()
 
-type Row = { id: string; at: number; read: boolean; subject: string; sender: string; snippet: string | null }
+/** subject, sender and snippet are null for a row the worker already knows (list only). */
+type Row = { id: string; at: number; read: boolean; subject: string | null; sender: string | null; snippet: string | null }
 
 /** One Apple Mail account as a mailbox. `account` is its name in Mail; `me` its address. */
 export function appleMail(accountId: string, account: string, me: Person, runner: Runner): MailApi {
@@ -236,6 +238,8 @@ export function appleMail(accountId: string, account: string, me: Person, runner
       throw explain(e as Error)
     }
   }
+  /** A mail's source: the one kept by the worker, else read from Mail. */
+  const sourceOf = async (id: string, raw: unknown) => (typeof raw === 'string' ? raw : (await call<{ source: string }>(SCRIPTS.get, { id })).source)
   return {
     async list(cursor, known) {
       const offset = cursor ? Number(cursor) || 0 : 0
@@ -252,8 +256,8 @@ export function appleMail(accountId: string, account: string, me: Person, runner
           accountId,
           id: r.id,
           threadId: r.id,
-          from: parseAddresses(r.sender)[0] ?? { name: '', email: '' },
-          subject: decodeHeader(r.subject),
+          from: r.sender === null && k ? k.from : (parseAddresses(r.sender ?? '')[0] ?? { name: '', email: '' }),
+          subject: r.subject === null && k ? k.subject : decodeHeader(r.subject ?? ''),
           snippet: r.snippet ?? k?.snippet ?? '',
           date: r.at,
           unread: !r.read,
@@ -273,7 +277,7 @@ export function appleMail(accountId: string, account: string, me: Person, runner
       const p = parseMessage(r.source)
       const h = p.headers
       const from = parseAddresses(h.from)[0] ?? { name: '', email: '' }
-      const full: MailFull = {
+      const full: MailFull & { raw: string } = {
         accountId,
         id,
         threadId: id,
@@ -290,7 +294,9 @@ export function appleMail(accountId: string, account: string, me: Person, runner
         text: p.html === null ? (p.text ?? '') : p.text,
         messageId: h['message-id'] ?? null,
         references: h.references ?? null,
-        files: p.files
+        files: p.files,
+        // The source: the worker keeps it for a few mails, for their files and images.
+        raw: r.source
       }
       return full
     },
@@ -336,8 +342,8 @@ export function appleMail(accountId: string, account: string, me: Person, runner
           accountId,
           id: r.id,
           threadId: r.id,
-          from: parseAddresses(r.sender)[0] ?? { name: '', email: '' },
-          subject: decodeHeader(r.subject),
+          from: parseAddresses(r.sender ?? '')[0] ?? { name: '', email: '' },
+          subject: decodeHeader(r.subject ?? ''),
           snippet: k?.snippet ?? '',
           date: r.at,
           unread: !r.read,
@@ -347,19 +353,17 @@ export function appleMail(accountId: string, account: string, me: Person, runner
     },
     // Mail's own search over AppleScript is slow; the people already seen are enough here.
     searchPeople: async () => [],
-    async attachment(id, index, cap) {
-      const r = await call<{ source: string }>(SCRIPTS.get, { id })
-      const p = parseMessage(r.source, { files: true })
+    async attachment(id, index, cap, raw) {
+      const p = parseMessage(await sourceOf(id, raw), { files: true })
       const file = p.files[index]
       const data = p.fileData?.[index]
       if (!file || !data || file.size > cap) return null
       return { name: file.name, type: data.type, base64: data.base64 }
     },
-    async inlineImages(id, cap) {
-      const r = await call<{ source: string }>(SCRIPTS.get, { id })
+    async inlineImages(id, cap, raw) {
       const out: Record<string, string> = {}
       let budget = INLINE_IMAGE_BYTES
-      for (const [cid, img] of Object.entries(parseMessage(r.source, { inline: true }).inline)) if (img.size <= cap && (budget -= img.size) >= 0) out[cid] = img.base64
+      for (const [cid, img] of Object.entries(parseMessage(await sourceOf(id, raw), { inline: true }).inline)) if (img.size <= cap && (budget -= img.size) >= 0) out[cid] = img.base64
       return out
     }
   }

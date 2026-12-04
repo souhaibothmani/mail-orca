@@ -20,6 +20,8 @@ import type {
   AccountsState,
   InboxBox,
   InboxData,
+  MailFull,
+  MailRef,
   MailSummary,
   Outgoing,
   Provider,
@@ -77,6 +79,20 @@ const BACKOFF_MS = [60_000, 120_000, 300_000]
 const KEPT_PER_BOX = 200
 /** How long rows from "Load older mail" stay after a reload. */
 const OLDER_KEPT_MS = 10 * 60_000
+/** The kept inbox is written at most this often. */
+const PERSIST_MS = 2_000
+/** Opened mails kept in the worker (with what their files and images need), at most. */
+const OPENED_MAX = 30
+const OPENED_CHARS = 30 * 1024 * 1024
+/** An Apple Mail or Zoho source holds every attachment: only the last few are kept. */
+const SOURCES_KEPT = 3
+/** A mail body bigger than this goes to the panel in pieces of this size (an answer is capped at 1 MiB). */
+const BODY_PIECE_CHARS = 250_000
+/** Unread mails read ahead after a reload, at most, and how many at once. */
+const PREFETCH_MAX = 5
+const PREFETCH_AT_ONCE = 2
+/** After a "too many calls" answer, reading ahead waits this long. */
+const PREFETCH_PAUSE_MS = 5 * 60_000
 
 type Fail = Error & { code?: string; status?: number }
 /** A login app as kept: the secret is not here, it is in the keychain. */
@@ -87,24 +103,28 @@ function isInbox(value: unknown): value is InboxData {
   return !!d && typeof d === 'object' && Array.isArray(d.boxes) && typeof d.loadedAt === 'number'
 }
 
-/** Where secrets live: the OS keychain when Orca has one, else the plugin's own storage. */
-async function useKeychain(orca: OrcaWorkerApi): Promise<boolean> {
+/** Where secrets live: the OS keychain when Orca has one, else the plugin's own storage; null = not known (ask again). */
+async function useKeychain(orca: OrcaWorkerApi): Promise<boolean | null> {
   try {
     const { status } = await orca.host.call('secrets.protection')
     return status === 'os-keyring'
   } catch {
-    return false
+    return null
   }
 }
 
 let stopNotifier: (() => void) | null = null
 let stopTick: (() => void) | null = null
-/** Orca awaits it before the worker stops: the clock and waiting native notifications end with it. */
-export function deactivate(): void {
+let flushInbox: (() => Promise<unknown>) | null = null
+/** Orca awaits it before the worker stops: the clock and waiting native notifications end with it; the kept inbox is written. */
+export async function deactivate(): Promise<void> {
   stopNotifier?.()
   stopNotifier = null
   stopTick?.()
   stopTick = null
+  const flush = flushInbox
+  flushInbox = null
+  await flush?.()
 }
 
 /** Tests keep notifications off alerter, also on a Mac that has it. */
@@ -132,8 +152,34 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // ---------- secrets, setup, accounts ----------
 
+  /** Asked once: the answer does not change while Orca runs. A failed ask counts as "no" and is asked again. */
+  let keychain: boolean | null = null
+  async function inKeychain(): Promise<boolean> {
+    keychain ??= await useKeychain(orca)
+    return keychain ?? false
+  }
+
+  /**
+   * The mailbox list, the app list, the colours and the bells: read from storage once, then kept
+   * here. Every write goes through `store`, so this copy is always the same as storage.
+   */
+  const memo = new Map<string, unknown>()
+  async function stored<T>(k: string, ok: (v: unknown) => boolean, empty: T): Promise<T> {
+    if (!memo.has(k)) {
+      const v = await orca.storage.get(k)
+      // A write landed while this read was on its way: that one is newer.
+      if (!memo.has(k)) memo.set(k, ok(v) ? v : empty)
+    }
+    return memo.get(k) as T
+  }
+  async function store(k: string, v: unknown): Promise<void> {
+    await orca.storage.set(k, v as never)
+    memo.set(k, v)
+  }
+  const isMap = (v: unknown) => !!v && typeof v === 'object' && !Array.isArray(v)
+
   async function putSecret(key: string, value: string): Promise<'keychain' | 'storage'> {
-    if (await useKeychain(orca)) {
+    if (await inKeychain()) {
       await orca.secrets.set(key, value)
       await orca.storage.delete(key)
       return 'keychain'
@@ -143,7 +189,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function getSecret(key: string): Promise<string | null> {
-    if (await useKeychain(orca)) {
+    if (await inKeychain()) {
       const v = await orca.secrets.get(key)
       if (v) return v
     }
@@ -152,7 +198,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function dropSecret(key: string): Promise<void> {
-    if (await useKeychain(orca)) await orca.secrets.delete(key).catch(() => undefined)
+    if (await inKeychain()) await orca.secrets.delete(key).catch(() => undefined)
     await orca.storage.delete(key)
   }
 
@@ -184,8 +230,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const tied = (await accounts()).map((a) =>
         a.appId || a.provider === 'applemail' ? a : { ...a, appId: a.provider === 'gmail' ? 'google-1' : 'microsoft-1' }
       )
-      await orca.storage.set(ACCOUNTS_KEY, tied as unknown as never)
-      await orca.storage.set(APPS_KEY, list as unknown as never)
+      await store(ACCOUNTS_KEY, tied)
+      await store(APPS_KEY, list)
       if (old) {
         await orca.storage.delete(OLD_SETUP_KEY)
         await dropSecret(OLD_GOOGLE_SECRET_KEY)
@@ -195,8 +241,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       throw e
     })
     await migrating
-    const v = await orca.storage.get(APPS_KEY)
-    return Array.isArray(v) ? (v as unknown as StoredApp[]) : []
+    return [...(await stored<StoredApp[]>(APPS_KEY, Array.isArray, []))]
   }
 
   /** The app id and secret for a sign-in or a renewal. */
@@ -229,8 +274,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function accounts(): Promise<Account[]> {
-    const v = await orca.storage.get(ACCOUNTS_KEY)
-    return Array.isArray(v) ? (v as unknown as Account[]) : []
+    return [...(await stored<Account[]>(ACCOUNTS_KEY, Array.isArray, []))]
   }
 
   async function state(): Promise<AccountsState> {
@@ -247,14 +291,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** The mailboxes whose new mail shows a notification (none at first). */
   async function notifyMap(): Promise<Record<string, boolean>> {
-    const v = await orca.storage.get(NOTIFY_KEY)
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as unknown as Record<string, boolean>) : {}
+    return { ...(await stored<Record<string, boolean>>(NOTIFY_KEY, isMap, {})) }
   }
 
   /** Chosen dot colours, by mailbox; kept apart from the mailbox so a new sign-in keeps it. */
   async function colorMap(): Promise<Record<string, string>> {
-    const v = await orca.storage.get(COLORS_KEY)
-    return v && typeof v === 'object' && !Array.isArray(v) ? (v as unknown as Record<string, string>) : {}
+    return { ...(await stored<Record<string, string>>(COLORS_KEY, isMap, {})) }
   }
 
   // ---------- people for the composer ----------
@@ -426,7 +468,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const kept = await putSecret(tokenKey(id), refreshToken)
       const account: Account = { id, provider: p.flow.provider, appId: p.appId, email, name, storedIn: kept, ...(zohoAccountId ? { region, zohoAccountId } : {}) }
       const list = (await accounts()).filter((a) => a.id !== id)
-      await orca.storage.set(ACCOUNTS_KEY, [...list, account] as unknown as never)
+      await store(ACCOUNTS_KEY, [...list, account])
       return kept
     })
     access.set(id, tokens)
@@ -477,7 +519,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (same) throw fail('invalid_params', `This client ID is already in the login app "${same.label}".`)
       if (next.provider !== 'outlook' && secret) await putSecret(appSecretKey(next.id), secret)
       // An edit keeps the app in its place.
-      await orca.storage.set(APPS_KEY, (before ? list.map((a) => (a.id === next.id ? next : a)) : [...list, next]) as unknown as never)
+      await store(APPS_KEY, (before ? list.map((a) => (a.id === next.id ? next : a)) : [...list, next]))
       orca.panels.post('accounts.changed', { at: Date.now() })
       return state()
     })
@@ -499,7 +541,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const account: Account = { id, provider: 'applemail', appId: '', email, name: '', mailAccount: name, storedIn: 'storage' }
     await withApps(async () => {
       const list = (await accounts()).filter((a) => a.id !== id)
-      await orca.storage.set(ACCOUNTS_KEY, [...list, account] as unknown as never)
+      await store(ACCOUNTS_KEY, [...list, account])
     })
     orca.panels.post('accounts.changed', { at: Date.now() })
     log(`added ${id} (Apple Mail account "${name}")`)
@@ -513,7 +555,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (!list.some((a) => a.id === appId)) return state()
       const users = (await accounts()).filter((a) => a.appId === appId)
       if (users.length) throw fail('invalid_params', `Remove its mailboxes first: ${users.map((u) => u.email).join(', ')}.`)
-      await orca.storage.set(APPS_KEY, list.filter((a) => a.id !== appId) as unknown as never)
+      await store(APPS_KEY, list.filter((a) => a.id !== appId))
       await dropSecret(appSecretKey(appId))
       orca.panels.post('accounts.changed', { at: Date.now() })
       return state()
@@ -566,21 +608,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     await hydrate()
     await dropSecret(tokenKey(accountId))
     access.delete(accountId)
-    await orca.storage.set(ACCOUNTS_KEY, (await accounts()).filter((a) => a.id !== accountId) as unknown as never)
+    await store(ACCOUNTS_KEY, (await accounts()).filter((a) => a.id !== accountId))
     const colors = await colorMap()
     if (colors[accountId]) {
       delete colors[accountId]
-      await orca.storage.set(COLORS_KEY, colors as unknown as never)
+      await store(COLORS_KEY, colors)
     }
     const notify = await notifyMap()
     if (notify[accountId]) {
       delete notify[accountId]
-      await orca.storage.set(NOTIFY_KEY, notify as unknown as never)
+      await store(NOTIFY_KEY, notify)
     }
     if (inbox) {
       inbox = { ...inbox, boxes: inbox.boxes.filter((b) => b.accountId !== accountId) }
       void persist()
     }
+    for (const k of [...opened.keys(), ...openedReads.keys()]) if (k.startsWith(`${accountId}\n`)) dropOpened(k)
     during?.removed.add(accountId)
     orca.panels.post('accounts.changed', { at: Date.now() })
     orca.panels.post('inbox.reloaded', { loadedAt: inbox?.loadedAt ?? 0 })
@@ -601,11 +644,40 @@ export default function activate(orca: OrcaWorkerApi): void {
     return hydrated
   }
 
+  /**
+   * The kept inbox is written at most once every PERSIST_MS: a burst of archives makes one write,
+   * not one each. The last change is always written (at the latest when the worker stops).
+   */
   let writing: Promise<unknown> = Promise.resolve()
-  function persist(): Promise<unknown> {
+  let writtenAt = 0
+  let persistTimer: ReturnType<typeof setTimeout> | null = null
+  function writeInbox(): Promise<unknown> {
+    writtenAt = Date.now()
     writing = writing
       .then(() => (inbox ? orca.storage.set(INBOX_KEY, inbox as unknown as never) : orca.storage.delete(INBOX_KEY)))
       .catch((e: Error) => log(`inbox not kept: ${e.message}`))
+    return writing
+  }
+  function persist(): void {
+    if (persistTimer) return
+    const wait = writtenAt + PERSIST_MS - Date.now()
+    if (wait <= 0) {
+      void writeInbox()
+      return
+    }
+    persistTimer = setTimeout(() => {
+      persistTimer = null
+      void writeInbox()
+    }, wait)
+    // The timer alone must not hold a process (tests) open.
+    ;(persistTimer as unknown as { unref?: () => void }).unref?.()
+  }
+  flushInbox = () => {
+    if (persistTimer) {
+      clearTimeout(persistTimer)
+      persistTimer = null
+      void writeInbox()
+    }
     return writing
   }
 
@@ -810,7 +882,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const map = await notifyMap()
     if (on) map[accountId] = true
     else delete map[accountId]
-    await orca.storage.set(NOTIFY_KEY, map as unknown as never)
+    await store(NOTIFY_KEY, map)
     orca.panels.post('accounts.changed', { at: Date.now() })
     void badge()
     return state()
@@ -842,6 +914,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const k = key(accountId, id)
     if (change.archived) during?.archived.add(k)
     if (change.unread !== undefined) during?.read.set(k, !change.unread)
+    // The opened copy follows: gone when archived, its read state when changed.
+    const kept = opened.get(k)
+    if (change.archived) dropOpened(k)
+    else if (kept && change.unread !== undefined) kept.mail = { ...kept.mail, unread: change.unread }
     if (inbox) {
       inbox = {
         ...inbox,
@@ -867,36 +943,42 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** A reload the panel waits for, at most RELOAD_ANSWER_MS: then the copy now, the rest by inbox.reloaded. */
   const reloadWithin = () => within(refreshInbox(), RELOAD_ANSWER_MS, () => inbox ?? { boxes: [], loadedAt: 0 })
 
-  orca.panels.handle('inbox.load', async ({ fresh }) => {
+  /** The copy the panel already has (same `loadedAt`) is not sent again: a short "unchanged" instead. */
+  const answerInbox = (data: InboxData, since: number | undefined) =>
+    since !== undefined && since === data.loadedAt && data.loadedAt !== 0 ? { boxes: [], loadedAt: data.loadedAt, unchanged: true as const } : data
+
+  orca.panels.handle('inbox.load', async ({ fresh, since }) => {
     await hydrate()
-    if (fresh || !inbox) return reloadWithin()
+    if (fresh || !inbox) return answerInbox(await reloadWithin(), since)
     // A mailbox added or removed since the copy was made: reload now.
     const ids = (await accounts()).map((a) => a.id).sort().join(',')
-    if (ids !== inbox.boxes.map((b) => b.accountId).sort().join(',')) return reloadWithin()
+    if (ids !== inbox.boxes.map((b) => b.accountId).sort().join(',')) return answerInbox(await reloadWithin(), since)
     // The clock reloads only some mailboxes: the panel's copy is as old as the last full reload.
     if (Date.now() - (fullAt || inbox.loadedAt) >= CACHE_MS) background()
-    return inbox
+    return answerInbox(inbox, since)
   })
+
+  /** Only the one mailbox, when the panel can put it in its own copy (`only`); else the whole inbox. */
+  const oneBox = (data: InboxData, box: InboxBox) => ({ boxes: [box], loadedAt: data.loadedAt, only: box.accountId })
 
   orca.panels.handle('inbox.more', async ({ accountId }) => {
     await hydrate()
     const account = await accountOf(accountId)
     const box = inbox?.boxes.find((b) => b.accountId === accountId)
     if (!inbox || !box?.next) return inbox ?? refreshInbox()
-    const page = await apiFor(account).list(box.next, new Map())
+    // The rows already kept are passed on: Gmail and Apple Mail skip what they already have.
+    const page = await apiFor(account).list(box.next, new Map(box.mails.map((m) => [m.id, m] as const)))
     // Read the box again: a reload, an archive or a removal may have landed meanwhile.
     const now = inbox?.boxes.find((b) => b.accountId === accountId)
     if (!inbox || !now) return inbox ?? refreshInbox()
     // A reload moved the box meanwhile: this page may not follow its rows any more.
-    if (now.next !== box.next) return inbox
+    if (now.next !== box.next) return oneBox(inbox, now)
     const seen = new Set(now.mails.map((m) => m.id))
     const mails: MailSummary[] = [...now.mails, ...page.mails.filter((m) => !seen.has(m.id))].slice(0, KEPT_PER_BOX)
-    inbox = {
-      ...inbox,
-      boxes: inbox.boxes.map((b) => (b.accountId === accountId ? { ...b, mails, next: page.next, moreAt: Date.now() } : b))
-    }
+    const grown: InboxBox = { ...now, mails, next: page.next, moreAt: Date.now() }
+    inbox = { ...inbox, boxes: inbox.boxes.map((b) => (b.accountId === accountId ? grown : b)) }
     void persist()
-    return inbox
+    return oneBox(inbox, grown)
   })
 
   /** A mail gone at the provider (moved or deleted elsewhere) leaves the rows too. */
@@ -909,23 +991,142 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('mail.open', ({ accountId, id }) => within(openMail(accountId, id), ANSWER_MS, slowAnswer))
+  // ---------- opened mails ----------
 
-  async function openMail(accountId: string, id: string) {
-    const api = apiFor(await accountOf(accountId))
-    const mail = await onMail(accountId, id, () => api.get(id))
+  /**
+   * Mails opened (or read ahead) lately, newest last, with what the provider needs for their files
+   * and images (`raw`): opening one again, replying, or showing its files reads nothing again.
+   */
+  type Opened = { mail: MailFull; raw: unknown; size: number }
+  const opened = new Map<string, Opened>()
+  /** Reads on their way, so an open and a read ahead of the same mail make one call. */
+  const openedReads = new Map<string, Promise<Opened>>()
+  const charsOf = (v: unknown) => (typeof v === 'string' ? v.length : v ? JSON.stringify(v).length : 0)
+
+  function dropOpened(k: string): void {
+    opened.delete(k)
+    openedReads.delete(k)
+  }
+
+  /** Keeps one opened mail as the newest; the oldest go when there are too many or they are too big. */
+  function keepOpened(k: string, entry: Opened): void {
+    opened.delete(k)
+    opened.set(k, entry)
+    let sources = 0
+    for (const [, e] of [...opened].reverse()) {
+      if (typeof e.raw !== 'string') continue
+      sources += 1
+      if (sources <= SOURCES_KEPT) continue
+      // The mail stays; its files are read again when asked for.
+      e.size -= charsOf(e.raw)
+      e.raw = undefined
+    }
+    let total = [...opened.values()].reduce((sum, e) => sum + e.size, 0)
+    for (const [kk, e] of opened) {
+      if (opened.size <= OPENED_MAX && total <= OPENED_CHARS) break
+      // The newest stays, even alone over the limit: its body may still be on its way in pieces.
+      if (kk === k) continue
+      opened.delete(kk)
+      total -= e.size
+    }
+  }
+
+  /** One mail in full: the kept copy, else one read (an open and a read ahead share it). */
+  function fullMail(account: Account, id: string): Promise<Opened> {
+    const k = key(account.id, id)
+    const hit = opened.get(k)
+    if (hit) {
+      opened.delete(k)
+      opened.set(k, hit)
+      return Promise.resolve(hit)
+    }
+    let reading = openedReads.get(k)
+    if (!reading) {
+      const read: Promise<Opened> = onMail(account.id, id, () => apiFor(account).get(id))
+        .then(({ raw, ...mail }) => {
+          const entry: Opened = { mail, raw, size: charsOf(mail.html) + charsOf(mail.text) + charsOf(raw) }
+          // Archived or removed while on its way: not kept.
+          if (openedReads.get(k) === read) keepOpened(k, entry)
+          return entry
+        })
+        .finally(() => {
+          if (openedReads.get(k) === read) openedReads.delete(k)
+        })
+      openedReads.set(k, read)
+      reading = read
+    }
+    return reading
+  }
+
+  /** What the provider kept of an opened mail for its files and images, if it is still kept. */
+  const rawOf = (accountId: string, id: string) => opened.get(key(accountId, id))?.raw
+
+  orca.panels.handle('mail.open', ({ accountId, id, unread }) => within(openMail(accountId, id, unread === true), ANSWER_MS, slowAnswer))
+
+  /** `shownUnread`: the panel's row says unread (a search hit may not be among the kept rows). */
+  async function openMail(accountId: string, id: string, shownUnread = false) {
+    const account = await accountOf(accountId)
+    const { mail } = await fullMail(account, id)
     // Everyone on an opened mail, but not your own mailboxes.
     const mine = new Set((await accounts()).map((a) => a.email.toLowerCase()))
     learn([mail.from, ...mail.to, ...mail.cc, ...mail.replyTo].filter((p) => !mine.has(p.email.toLowerCase())), 1, mail.date)
-    if (mail.unread) {
+    // The kept copy may be from before a change elsewhere: the inbox row counts too.
+    const row = inbox?.boxes.find((b) => b.accountId === accountId)?.mails.find((m) => m.id === id)
+    if (mail.unread || row?.unread || shownUnread) {
       // Opening marks it read, as mail apps do. The mail shows even if this call fails.
-      api
+      apiFor(account)
         .setRead(id, true)
         .then(() => changeMail(accountId, id, { unread: false }))
         .catch((e: Error) => log(`mark read failed: ${e.message}`))
     }
-    return { mail: { ...mail, unread: false } }
+    const out: MailFull = { ...mail, unread: false }
+    // A body over one answer goes in pieces (mail.bodyPiece), from the kept copy.
+    const field: 'html' | 'text' | null = (out.html?.length ?? 0) > BODY_PIECE_CHARS ? 'html' : (out.text?.length ?? 0) > BODY_PIECE_CHARS ? 'text' : null
+    if (!field) return { mail: out }
+    const pieces = Math.ceil((out[field] ?? '').length / BODY_PIECE_CHARS)
+    // The panel shows the HTML when there is one: the text would only make the answer bigger.
+    return { mail: { ...out, [field]: '', ...(field === 'html' ? { text: null } : {}) }, body: { field, pieces } }
   }
+
+  orca.panels.handle('mail.bodyPiece', async ({ accountId, id, field, index }) => {
+    const text = opened.get(key(accountId, id))?.mail[field === 'html' ? 'html' : 'text']
+    if (!text || !Number.isInteger(index) || index < 0 || index * BODY_PIECE_CHARS >= text.length) return { piece: null }
+    return { piece: text.slice(index * BODY_PIECE_CHARS, (index + 1) * BODY_PIECE_CHARS) }
+  })
+
+  /**
+   * Reads ahead the newest unread mails the panel shows, so they open at once. Gmail and Outlook
+   * only: Apple Mail answers one script at a time, and Zoho gives a mail only as its whole source,
+   * files included. PREFETCH_AT_ONCE at a time, one run at a time, and it stops at the first "too
+   * many calls". A read does not mark a mail read (Gmail format=full, Graph GET).
+   */
+  let prefetching = false
+  let prefetchPausedUntil = 0
+  orca.panels.handle('mail.prefetch', async ({ mails }) => {
+    if (prefetching || Date.now() < prefetchPausedUntil || !Array.isArray(mails)) return { ok: true as const }
+    prefetching = true
+    void (async () => {
+      const list = await accounts()
+      const todo: { account: Account; id: string }[] = []
+      for (const ref of mails.slice(0, PREFETCH_MAX)) {
+        const account = list.find((a) => a.id === ref?.accountId)
+        if (!account || (account.provider !== 'gmail' && account.provider !== 'outlook') || typeof ref.id !== 'string') continue
+        const k = key(account.id, ref.id)
+        if (!opened.has(k) && !openedReads.has(k)) todo.push({ account, id: ref.id })
+      }
+      const next = async () => {
+        for (let t = todo.shift(); t && Date.now() >= prefetchPausedUntil; t = todo.shift()) {
+          await fullMail(t.account, t.id).catch((e: Fail) => {
+            if (e.code === 'rate_limited' || e.status === 429) prefetchPausedUntil = Date.now() + PREFETCH_PAUSE_MS
+          })
+        }
+      }
+      await Promise.all(Array.from({ length: PREFETCH_AT_ONCE }, next))
+    })()
+      .catch((e: Error) => log(`read ahead: ${e.message}`))
+      .finally(() => (prefetching = false))
+    return { ok: true as const }
+  })
 
   /**
    * An archive or read change the panel already shows as done. It answers when it is done, or
@@ -1012,7 +1213,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let posted = false
     const maybeSent = (e: Fail) => posted && unclear(e)
     const work = (async () => {
-      const reply = out.reply ? { mail: await api.get(out.reply.id), all: out.reply.all } : undefined
+      const reply = out.reply ? { mail: (await fullMail(account, out.reply.id)).mail, all: out.reply.all } : undefined
       posted = true
       await api.send({ to: to.people, cc: cc.people, subject: out.subject, text: out.body, reply }, out.draft)
       // People you write to are the best suggestions next time.
@@ -1077,7 +1278,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const colors = await colorMap()
     if (color) colors[accountId] = color.toLowerCase()
     else delete colors[accountId]
-    await orca.storage.set(COLORS_KEY, colors as unknown as never)
+    await store(COLORS_KEY, colors)
     orca.panels.post('accounts.changed', { at: Date.now() })
     return state()
   })
@@ -1103,8 +1304,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       imageSize.delete(k)
     }
   }
-  /** The cid: images of recent mails, fetched once per mail. */
-  const inlineByMail = new Map<string, Promise<Record<string, string>>>()
+  /**
+   * The cid: images of recent mails, fetched once per mail. Each one leaves its mail's copy once it
+   * is a data: URL in `images` (`done`), so it is not held twice.
+   */
+  const inlineByMail = new Map<string, { all: Promise<Record<string, string>>; done: Set<string> }>()
 
   /** One answer carries at most this much of an image's data: URL; a bigger one comes in pieces. */
   const PIECE_CHARS = 700_000
@@ -1122,11 +1326,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   const fileJobs = new Map<string, Promise<FileJob>>()
   /** Characters of base64 held per finished job; unfinished jobs are never pushed out. */
   const fileChars = new Map<string, number>()
-  const FILE_CACHE_CHARS = 80 * 1024 * 1024
+  const FILE_CACHE_CHARS = 25 * 1024 * 1024
   const trimFiles = () => {
     let total = [...fileChars.values()].reduce((a, b) => a + b, 0)
     for (const [k, n] of fileChars) {
-      if (total <= FILE_CACHE_CHARS && fileJobs.size <= 40) break
+      if (total <= FILE_CACHE_CHARS && fileJobs.size <= 8) break
       fileJobs.delete(k)
       fileChars.delete(k)
       total -= n
@@ -1140,7 +1344,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     let job = fileJobs.get(key)
     if (!job) {
       job = apiFor(account)
-        .attachment(id, index, FILE_MAX_BYTES)
+        .attachment(id, index, FILE_MAX_BYTES, rawOf(accountId, id))
         .then((f): FileJob => {
           if (!f) return null
           // A picture is shown only when its bytes say so (never SVG or HTML).
@@ -1190,21 +1394,35 @@ export default function activate(orca: OrcaWorkerApi): void {
       pending = (async (): Promise<string | null> => {
         if (isCid) {
           const mailKey = `${accountId}\n${id}`
-          let all = inlineByMail.get(mailKey)
-          if (!all) {
-            all = apiFor(account).inlineImages(id, MAX_IMAGE_BYTES)
-            inlineByMail.set(mailKey, all)
-            // A few mails only: their images are held whole until the next mails push them out.
-            if (inlineByMail.size > 2) inlineByMail.delete(inlineByMail.keys().next().value as string)
-            // A failed read is tried again next time.
-            all.catch(() => inlineByMail.delete(mailKey))
-          }
           let cid = clean.slice(4)
           try {
             cid = decodeURIComponent(cid)
           } catch {}
-          const found = (await all)[cidOf(cid)]
+          const wanted = cidOf(cid)
+          let entry = inlineByMail.get(mailKey)
+          // Given out before and pushed out of `images` since: the mail's images are read again.
+          if (entry?.done.has(wanted)) {
+            inlineByMail.delete(mailKey)
+            entry = undefined
+          }
+          if (!entry) {
+            const all = apiFor(account).inlineImages(id, MAX_IMAGE_BYTES, rawOf(accountId, id))
+            const made = { all, done: new Set<string>() }
+            entry = made
+            inlineByMail.set(mailKey, made)
+            // A few mails only: their images are held whole until the next mails push them out.
+            if (inlineByMail.size > 2) inlineByMail.delete(inlineByMail.keys().next().value as string)
+            // A failed read is tried again next time.
+            all.catch(() => inlineByMail.get(mailKey) === made && inlineByMail.delete(mailKey))
+          }
+          const record = await entry.all
+          const found = record[wanted]
           const data = found ? toDataUrl(Buffer.from(found, 'base64')) : null
+          // Now held as a data: URL in `images`: the mail's copy lets it go.
+          if (found) {
+            delete record[wanted]
+            entry.done.add(wanted)
+          }
           keep(key, data)
           return data
         }
@@ -1268,7 +1486,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     within(
       (async () => {
         const account = await accountOf(accountId)
-        const mail = await onMail(accountId, id, () => apiFor(account).get(id))
+        const { mail } = await fullMail(account, id)
         const { to, cc } = replyRecipients(mail, account.email, all)
         return { to: to.map(formatPerson).join(', '), cc: cc.map(formatPerson).join(', '), subject: replySubject(mail.subject) }
       })(),
