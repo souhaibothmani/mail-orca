@@ -1116,6 +1116,9 @@ test('search across mailboxes: each mailbox searches every folder, newest first;
   const down = await worker.request('mail.search', { query: 'gmail-down', view: 'all' })
   assert.deepEqual(down.failed, ['Me@Gmail.com'])
   assert.deepEqual((await worker.request('mail.search', { query: 'p', view: 'all' })).results, [], 'one letter: nothing asked')
+  // The Deleted Items and Junk ids are read once, not at every search.
+  await worker.request('mail.search', { query: 'plan', view: 'all' })
+  assert.equal(api.calls.filter((c) => c.url.includes('/mailFolders/junkemail')).length, 1)
   await worker.deactivate()
 })
 

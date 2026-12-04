@@ -85,7 +85,9 @@ export const SCRIPTS = {
   search: wrap(`
   const b = inbox(account(input.account))
   // Every word in the subject or the sender, as the panel's own filter does.
-  const found = b.messages.whose({ _and: input.words.map((w) => ({ _or: [{ subject: { _contains: w } }, { sender: { _contains: w } }] })) })
+  const one = (w) => ({ _or: [{ subject: { _contains: w } }, { sender: { _contains: w } }] })
+  // One word: the plain condition (an _and of a single condition may not be taken by Mail).
+  const found = b.messages.whose(input.words.length === 1 ? one(input.words[0]) : { _and: input.words.map(one) })
   // Ids and dates once (each read runs the filter again), then only the newest rows one by one.
   const ids = found.id()
   const dates = found.dateReceived()

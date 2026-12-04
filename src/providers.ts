@@ -283,17 +283,25 @@ function outlookSummary(accountId: string, m: GraphMessage): MailSummary {
   }
 }
 
+/** Deleted Items and Junk per Outlook mailbox; kept here, as each request builds its own helper. */
+const trashIds = new Map<string, Promise<Set<string>>>()
+
 export function outlook(accountId: string, http: Http): MailApi {
   const msg = (id: string) => `${GRAPH}/messages/${encodeURIComponent(id)}`
   /** The ids of Deleted Items and Junk, read once per mailbox (a failure is tried again later). */
-  let trash: Promise<Set<string>> | null = null
-  const trashFolders = () =>
-    (trash ??= Promise.all(
-      ['deleteditems', 'junkemail'].map((f) => http<{ id?: string }>('GET', `${GRAPH}/mailFolders/${f}?$select=id`).then((x) => x.id ?? '').catch(() => ''))
-    ).then((ids) => {
-      if (ids.some((id) => !id)) trash = null
-      return new Set(ids.filter(Boolean))
-    }))
+  const trashFolders = () => {
+    let ids = trashIds.get(accountId)
+    if (!ids) {
+      ids = Promise.all(
+        ['deleteditems', 'junkemail'].map((f) => http<{ id?: string }>('GET', `${GRAPH}/mailFolders/${f}?$select=id`).then((x) => x.id ?? '').catch(() => ''))
+      ).then((found) => {
+        if (found.some((id) => !id)) trashIds.delete(accountId)
+        return new Set(found.filter(Boolean))
+      })
+      trashIds.set(accountId, ids)
+    }
+    return ids
+  }
   return {
     async list(cursor) {
       // The next page is a whole URL Graph gives; only Graph's own host is followed.
