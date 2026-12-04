@@ -52,3 +52,15 @@ test('To and Cc: the address being typed, and picking a suggestion into the fiel
   assert.deepEqual(L.emailsIn('Ann <ANN@a.com>; b@y.io'), ['ann@a.com', 'b@y.io'])
   assert.equal(L.SUGGEST_FROM, 4)
 })
+
+test('search: every word in sender, subject or first words, accents ignored; results once each, newest first', () => {
+  const m = { ...row('gmail:a', 'g1', 300), from: { name: 'Rubén Van Dam', email: 'ruben@boi.test' }, subject: 'Q1 plan', snippet: 'numbers for Thursday' }
+  assert.equal(L.matchesQuery(m, 'ruben q1'), true)
+  assert.equal(L.matchesQuery(m, 'THURSDAY'), true)
+  assert.equal(L.matchesQuery(m, 'boi.test'), true)
+  assert.equal(L.matchesQuery(m, 'ruben friday'), false)
+  assert.equal(L.matchesQuery(m, '  '), false)
+  const a = row('gmail:a', 'x', 100)
+  const b = row('outlook:b', 'y', 200)
+  assert.deepEqual(L.searchResults([a], [b, a]).map((r: MailSummary) => r.id), ['y', 'x'])
+})

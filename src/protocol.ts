@@ -59,6 +59,11 @@ declare module 'orca' {
       output: { wait: true } | { missing: true } | { name: string; type: string; image: string | null; size: number; pieces: number }
     }
     'mail.filePiece': { input: MailRef & { index: number; piece: number }; output: { data: string | null } }
+    /**
+     * Search across mailboxes (`all`, or one): each mailbox's own search, every folder (Apple Mail:
+     * its Inbox). `failed`: the mailboxes that did not answer in time or refused.
+     */
+    'mail.search': { input: { query: string; view: string }; output: { results: MailSummary[]; failed: string[] } }
     /** Sends now, or saves in the mailbox's real Drafts folder (`draft: true`). */
     /** `pending`: still on its way after 20 s; `mail.sent` or `mail.failed` (with the mail) follows. */
     'mail.send': { input: Outgoing; output: { ok: true; pending?: boolean; sendId?: string } }

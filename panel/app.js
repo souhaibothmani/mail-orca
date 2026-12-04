@@ -5,6 +5,8 @@ import { openLink } from './links.js'
 import { mailBody } from './mailbody.js'
 import {
   ALL,
+  matchesQuery,
+  searchResults,
   PALETTE,
   SUGGEST_FROM,
   emailsIn,
@@ -27,6 +29,7 @@ const VIEW_KEY = 'mail.view'
 // ---------- icons (lucide paths, drawn inline: the frame has no network) ----------
 
 const ICONS = {
+  search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
   back: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
   refresh:
     '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
@@ -40,8 +43,10 @@ const ICONS = {
   users:
     '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
   x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
-  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
-  image: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
+  download:
+    '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/>',
+  image:
+    '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
   clip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
@@ -118,6 +123,8 @@ const S = {
   appRemoveArmed: null,
   /** Apple Mail's accounts, once asked: null = not asked; { loading } while asking. */
   apple: null,
+  /** The search over the mailboxes: { q, remote, loading, failed } while open, else null. */
+  search: null,
   /** Composers whose send is still on its way, by sendId: one comes back if its send fails. */
   sends: {},
   /** Composers that came back while another one was open: they open when it closes. */
@@ -136,6 +143,12 @@ const busy = () => S.pending > 0
 function setView(view) {
   S.view = view
   S.menu = null
+  // The same words, now in the mailbox (or all) just chosen; the old mailbox's finds go.
+  if (S.search) {
+    S.search.remote = []
+    S.search.failed = []
+    setTimeout(() => searchFor(S.search?.q ?? ''), 0)
+  }
   try {
     localStorage.setItem(VIEW_KEY, view)
   } catch {}
@@ -198,7 +211,16 @@ async function load(fresh = false, quiet = false) {
 
 /** A change the worker announced (or this panel made): rows and counts follow at once. */
 function applyChange({ accountId, id, archived, unread }) {
-  if (!S.data) return
+  // Rows the search found on the server follow too: gone when archived, read state as it is now.
+  if (S.search?.remote.length) {
+    S.search.remote = archived
+      ? S.search.remote.filter((m) => !(m.accountId === accountId && m.id === id))
+      : S.search.remote.map((m) => (m.accountId === accountId && m.id === id && unread !== undefined ? { ...m, unread } : m))
+  }
+  if (!S.data) {
+    render()
+    return
+  }
   S.data = {
     ...S.data,
     boxes: S.data.boxes.map((b) => {
@@ -476,7 +498,11 @@ function buildBody(mail) {
       ? Promise.resolve(null)
       : request('mail.image', { accountId: mail.accountId, id: mail.id, src })
           // Still downloading when its answer was due: asked once more (a "no" is final).
-          .then(async (a) => (!a.later || S.bodyEl !== el ? a : (await new Promise((r) => setTimeout(r, 2000)), request('mail.image', { accountId: mail.accountId, id: mail.id, src }))))
+          .then(async (a) =>
+            !a.later || S.bodyEl !== el
+              ? a
+              : (await new Promise((r) => setTimeout(r, 2000)), request('mail.image', { accountId: mail.accountId, id: mail.id, src }))
+          )
           .then(async (a) => {
             if (a.data || !a.pieces) return a.data
             // A big image (a newsletter banner): its data: URL in pieces, one answer each. Pushed
@@ -730,12 +756,134 @@ function mailRow(m) {
 
 // ---------- screens ----------
 
+// ---------- search across the mailboxes ----------
+
+let searchSeq = 0
+let searchTimer
+
+/** Opens the search bar (Cmd/Ctrl+F, "/", or the magnifier) on the inbox, with the cursor in it. */
+function openSearch() {
+  if (!accounts().length) return
+  if (!S.search) S.search = { q: '', remote: [], loading: false, failed: [] }
+  if (S.screen !== 'inbox') go('inbox')
+  else render()
+  setTimeout(() => {
+    const el = document.querySelector('[data-k="search"]')
+    el?.focus()
+    el?.select?.()
+  }, 0)
+}
+
+function closeSearch() {
+  S.search = null
+  searchSeq++
+  clearTimeout(searchTimer)
+  render()
+}
+
+/**
+ * The rows already loaded filter at once; a moment after typing stops, the mailboxes' own search
+ * runs too (every folder, older mail included). Only the newest ask is shown.
+ */
+function searchFor(q) {
+  const sr = S.search
+  if (!sr) return
+  sr.q = q
+  clearTimeout(searchTimer)
+  const seq = ++searchSeq
+  if (q.trim().length < 2) {
+    sr.remote = []
+    sr.loading = false
+    sr.failed = []
+    render()
+    return
+  }
+  sr.loading = true
+  render()
+  searchTimer = setTimeout(() => {
+    request('mail.search', { query: q.trim(), view: S.view })
+      .then((a) => {
+        if (seq !== searchSeq || S.search !== sr) return
+        sr.remote = a.results
+        sr.failed = a.failed
+      })
+      .catch((e) => {
+        if (seq === searchSeq && S.search === sr) sr.failed = [e?.message || 'the search failed']
+      })
+      .finally(() => {
+        if (seq !== searchSeq || S.search !== sr) return
+        sr.loading = false
+        render()
+      })
+  }, 400)
+}
+
+function searchBar() {
+  const sr = S.search
+  const input = h('input', {
+    class: 'search-input',
+    key: 'search',
+    keep: true,
+    type: 'search',
+    value: sr.q,
+    placeholder: S.view === ALL ? 'Search all mailboxes' : `Search ${viewLabel(S.view)}`,
+    'aria-label': 'Search mail',
+    autocomplete: 'off',
+    oninput: (e) => searchFor(e.target.value),
+    onkeydown: (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        closeSearch()
+      } else if (e.key === 'Enter' && !e.isComposing) {
+        // The newest result opens; arrows and Tab reach the rows.
+        const first = visibleResults()[0]
+        if (first) openMail(first)
+      }
+    }
+  })
+  return h(
+    'div',
+    { class: 'searchbar' },
+    icon('search'),
+    input,
+    h('button', { class: 'icon-btn', title: 'Close search (Esc)', 'aria-label': 'Close search', onclick: closeSearch }, icon('x'))
+  )
+}
+
+/**
+ * What the search shows, and what Enter opens: nothing under 2 letters; loaded rows that match
+ * and the server's finds, both only of the mailbox (or all) shown now.
+ */
+function visibleResults() {
+  const sr = S.search
+  if (!sr || sr.q.trim().length < 2) return []
+  const remote = sr.remote.filter((m) => S.view === ALL || m.accountId === S.view)
+  return searchResults(
+    mailsOf(S.data, S.view).filter((m) => matchesQuery(m, sr.q)),
+    remote
+  )
+}
+
+function searchList() {
+  const sr = S.search
+  if (sr.q.trim().length < 2) return h('div', { class: 'hint' }, 'Type at least 2 letters. Gmail words like from: or subject: work too.')
+  const rows = visibleResults()
+  const status = sr.loading
+    ? `${rows.length} found here · searching the mailboxes…`
+    : `${rows.length} found${sr.failed.length ? ` · not searched: ${sr.failed.join(', ')}` : ''}`
+  return [
+    h('div', { class: 'search-status' }, status),
+    rows.length ? rows.map(mailRow) : sr.loading ? null : h('div', { class: 'empty' }, 'Nothing found.')
+  ]
+}
+
 function inboxScreen() {
   const list = accounts()
   const bar = h(
     'div',
     { class: 'bar' },
     switcher(),
+    iconButton('search', 'Search (Cmd/Ctrl+F)', openSearch, { disabled: list.length === 0 }),
     iconButton('refresh', 'Refresh', () => load(true), { disabled: busy(), spin: busy() }),
     iconButton('pencil', 'New mail', newMail, { disabled: list.length === 0 })
   )
@@ -765,6 +913,7 @@ function inboxScreen() {
     )
   const mails = mailsOf(S.data, S.view)
   const more = boxes.some((b) => b.next)
+  if (S.search) return page([bar, searchBar(), banners(), searchList()])
   return page([
     bar,
     banners(),
@@ -851,7 +1000,11 @@ function mailScreen() {
           'div',
           { class: 'files' },
           h('div', { class: 'k' }, `${m.files.length} attachment${m.files.length > 1 ? 's' : ''}`),
-          h('div', { class: 'tiles' }, m.files.map((f, i) => attachment(m, f, i)))
+          h(
+            'div',
+            { class: 'tiles' },
+            m.files.map((f, i) => attachment(m, f, i))
+          )
         )
       : null
   ])
@@ -1398,7 +1551,14 @@ function loadFile(m, i) {
         if (!got) throw new Error('The file did not arrive whole: try again.')
         const { meta, b64 } = got
         // A picture keeps only its data: URL; another file its bytes, until it is saved.
-        Object.assign(entry, { state: 'ready', name: meta.name, type: meta.type, image: meta.image, b64: meta.image ? null : b64, url: meta.image ? `data:${meta.image};base64,${b64}` : null })
+        Object.assign(entry, {
+          state: 'ready',
+          name: meta.name,
+          type: meta.type,
+          image: meta.image,
+          b64: meta.image ? null : b64,
+          url: meta.image ? `data:${meta.image};base64,${b64}` : null
+        })
       } catch (e) {
         Object.assign(entry, { state: 'error', error: e?.message || 'The file did not load.' })
       }
@@ -1419,7 +1579,11 @@ function bytesOf(b64) {
 }
 
 /** Only the name: no folders from what the sender wrote. */
-const baseName = (name) => String(name || 'file').split(/[\\/]/).pop().replace(/^\.+/, '') || 'file'
+const baseName = (name) =>
+  String(name || 'file')
+    .split(/[\\/]/)
+    .pop()
+    .replace(/^\.+/, '') || 'file'
 
 /**
  * Save: the file goes to Orca's save dialog. Orca needs it right after a click: a file that had to
@@ -1430,7 +1594,8 @@ async function saveFile(m, f, i) {
   const started = Date.now()
   const e = await loadFile(m, i)
   if (e.state !== 'ready') return (S.error = e.error), render()
-  if (was !== 'ready' && Date.now() - started > 3000) return (S.error = 'Downloaded. Click Save again to choose where to keep it.'), render()
+  if (was !== 'ready' && Date.now() - started > 3000)
+    return (S.error = 'Downloaded. Click Save again to choose where to keep it.'), render()
   const b64 = e.b64 ?? (e.url ? e.url.slice(e.url.indexOf(',') + 1) : '')
   try {
     await orca.files?.saveAs({ suggestedName: baseName(e.name || f.name), mimeType: e.type || undefined, data: bytesOf(b64).buffer })
@@ -1449,12 +1614,26 @@ function attachment(m, f, i) {
   const picture = PICTURE.test(f.name) && f.size <= FILE_MAX
   // After this render: loading redraws, and a redraw inside a redraw would show an older card.
   if (picture && !e && f.size <= AUTO_FILE_BYTES) queueMicrotask(() => void loadFile(m, i))
-  const save = h('button', { class: 'tile-save', title: `Save ${f.name}`, 'aria-label': `Save ${f.name}`, onclick: () => void saveFile(m, f, i) }, icon('download'))
+  const save = h(
+    'button',
+    { class: 'tile-save', title: `Save ${f.name}`, 'aria-label': `Save ${f.name}`, onclick: () => void saveFile(m, f, i) },
+    icon('download')
+  )
   if (picture && e?.state === 'ready' && e.url)
     return h(
       'span',
       { class: 'tile' },
-      h('button', { class: 'tile-open', key: `file-${i}`, title: f.name, 'aria-label': `Open ${f.name}`, onclick: () => ((S.lightbox = { url: e.url, name: f.name, opener: `file-${i}` }), render()) }, h('img', { src: e.url, alt: '' })),
+      h(
+        'button',
+        {
+          class: 'tile-open',
+          key: `file-${i}`,
+          title: f.name,
+          'aria-label': `Open ${f.name}`,
+          onclick: () => ((S.lightbox = { url: e.url, name: f.name, opener: `file-${i}` }), render())
+        },
+        h('img', { src: e.url, alt: '' })
+      ),
       save
     )
   const ext = (f.name.includes('.') ? f.name.split('.').pop() : '').slice(0, 6).toUpperCase()
@@ -1469,7 +1648,11 @@ function attachment(m, f, i) {
       // A picture not loaded yet loads; anything else (also a "picture" that is not one) saves.
       onclick: () => void (picture && e?.state !== 'ready' ? loadFile(m, i) : saveFile(m, f, i))
     },
-    h('span', { class: 'file-card-icon' }, icon(e?.state === 'loading' ? 'refresh' : picture ? 'image' : 'clip', e?.state === 'loading' ? 'spin' : '')),
+    h(
+      'span',
+      { class: 'file-card-icon' },
+      icon(e?.state === 'loading' ? 'refresh' : picture ? 'image' : 'clip', e?.state === 'loading' ? 'spin' : '')
+    ),
     h('span', { class: 'file-card-text' }, h('span', { class: 'file-card-name' }, f.name), h('span', { class: 'file-card-kind' }, status))
   )
 }
@@ -1487,20 +1670,44 @@ function lightbox() {
   return h(
     'div',
     { class: 'lightbox', role: 'dialog', 'aria-modal': 'true', 'aria-label': box.name, onclick: close },
-    h('div', { class: 'lightbox-bar', onclick: (ev) => ev.stopPropagation() }, h('span', { class: 'lightbox-name' }, box.name), h('button', { class: 'icon-btn', key: 'lightbox-close', title: 'Close', 'aria-label': 'Close', onclick: close }, icon('x'))),
+    h(
+      'div',
+      { class: 'lightbox-bar', onclick: (ev) => ev.stopPropagation() },
+      h('span', { class: 'lightbox-name' }, box.name),
+      h('button', { class: 'icon-btn', key: 'lightbox-close', title: 'Close', 'aria-label': 'Close', onclick: close }, icon('x'))
+    ),
     h('img', { class: 'lightbox-img', src: box.url, alt: box.name, onclick: (ev) => ev.stopPropagation() })
   )
 }
 
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && S.lightbox) {
-    e.stopPropagation()
-    const opener = S.lightbox.opener
-    S.lightbox = null
-    render()
-    if (opener) root.querySelector(`[data-k="${CSS.escape(opener)}"]`)?.focus()
-  }
-}, true)
+// Cmd/Ctrl+F, or "/" outside a text field: search the mailboxes (not while writing a mail).
+document.addEventListener(
+  'keydown',
+  (e) => {
+    // Only from the inbox and a mail: never over a mail being written or a form in Mailboxes.
+    if ((S.screen !== 'inbox' && S.screen !== 'mail') || S.lightbox) return
+    const typing = e.target instanceof HTMLElement && (e.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName))
+    if (((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'f') || (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey)) {
+      e.preventDefault()
+      openSearch()
+    }
+  },
+  true
+)
+
+document.addEventListener(
+  'keydown',
+  (e) => {
+    if (e.key === 'Escape' && S.lightbox) {
+      e.stopPropagation()
+      const opener = S.lightbox.opener
+      S.lightbox = null
+      render()
+      if (opener) root.querySelector(`[data-k="${CSS.escape(opener)}"]`)?.focus()
+    }
+  },
+  true
+)
 
 function render() {
   const active = document.activeElement

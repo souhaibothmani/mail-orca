@@ -56,6 +56,10 @@ let ANSWER_MS = 25_000
 let RELOAD_ANSWER_MS = 22_000
 /** A send still on its way after this answers `pending`; `mail.sent` or `mail.failed` follows. */
 let SEND_ANSWER_MS = 20_000
+/** A mailbox's part of a search answers within this, or is left out (listed as failed). */
+const SEARCH_MAIL_MS = 20_000
+/** Results per mailbox for one search. */
+const SEARCH_LIMIT = 25
 /** A remote people search answers within this, else with the people already known. */
 let SEARCH_ANSWER_MS = 15_000
 /** A call to Google or Microsoft slower than this is logged, to find slow steps later. */
@@ -1198,6 +1202,33 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('link.orca', async ({ url }) => {
     await openInOrca(String(url ?? ''))
     return { ok: true as const }
+  })
+
+  /**
+   * Search across mailboxes, all at once. Each mailbox answers within SEARCH_MAIL_MS or is listed
+   * in `failed`; the others still show. Newest first, at most SEARCH_LIMIT per mailbox.
+   */
+  orca.panels.handle('mail.search', async ({ query, view }) => {
+    const q = query.trim().slice(0, 200)
+    if (q.length < 2) return { results: [], failed: [] }
+    await hydrate()
+    const list = (await accounts()).filter((a) => view === 'all' || a.id === view)
+    const failed: string[] = []
+    const found = await Promise.all(
+      list.map((a) => {
+        const known = new Map((inbox?.boxes.find((b) => b.accountId === a.id)?.mails ?? []).map((m) => [m.id, m] as const))
+        return within(apiFor(a).searchMail(q, SEARCH_LIMIT, known), SEARCH_MAIL_MS, () => null)
+          .catch((e: Error) => {
+            log(`search on ${kindOf(a.id)}: ${e.message}`)
+            return null
+          })
+          .then((rows) => {
+            if (rows === null) failed.push(a.email)
+            return rows ?? []
+          })
+      })
+    )
+    return { results: found.flat().sort((x, y) => y.date - x.date), failed }
   })
 
   orca.panels.handle('mail.replyTo', ({ accountId, id, all }) =>

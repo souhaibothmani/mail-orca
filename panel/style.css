@@ -1260,3 +1260,45 @@ h2.sec .num,
   object-fit: contain;
   border-radius: 4px;
 }
+
+/* ---------- search ---------- */
+
+.searchbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--soft);
+}
+
+.searchbar:focus-within {
+  border-color: var(--primary);
+}
+
+.searchbar svg {
+  color: var(--muted);
+}
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+}
+
+.search-input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.search-status {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 2px 0 6px;
+}
