@@ -1,4 +1,4 @@
-// Sign-in for Google and Microsoft: OAuth 2 with PKCE and a loopback redirect, as desktop apps do.
+// Sign-in for Google, Microsoft and Zoho: OAuth 2 with PKCE and a loopback redirect, as desktop apps do.
 // The worker listens on 127.0.0.1 for the browser to come back; when it cannot (no server, a
 // browser that will not reach it) the panel pastes the address the browser landed on.
 import { createHash, randomBytes } from 'node:crypto'
@@ -7,7 +7,12 @@ import type { Provider } from './protocol'
 /** The providers that sign in with OAuth (Apple Mail keeps its own sign-in). */
 export type OAuthProvider = Exclude<Provider, 'applemail'>
 
-export type OAuthApp = { clientId: string; clientSecret?: string }
+export type OAuthApp = {
+  clientId: string
+  clientSecret?: string
+  /** Zoho only: the data centre where the app was made, e.g. "zoho.eu" (see ZOHO_REGIONS). */
+  region?: string
+}
 
 export type Tokens = { access: string; refresh: string | null; expiresAt: number }
 
@@ -38,7 +43,56 @@ export const OUTLOOK_SCOPES = [
   'https://graph.microsoft.com/Mail.Send'
 ]
 
-const ENDPOINTS: Record<OAuthProvider, { auth: string; token: string; scopes: string[] }> = {
+/** Read and change mail (read, archive, drafts, send), and see the account and its folders. */
+export const ZOHO_SCOPES = ['ZohoMail.accounts.READ', 'ZohoMail.folders.READ', 'ZohoMail.messages.ALL']
+
+/**
+ * Zoho's data centres, by domain. Accounts live in one; the app is made in the console of one
+ * (api-console.<domain>), and the sign-in starts there. Mail answers at mail.<domain>.
+ */
+export const ZOHO_REGIONS: Record<string, string> = {
+  'zoho.eu': 'Europe',
+  'zoho.com': 'United States',
+  'zoho.in': 'India',
+  'zoho.com.au': 'Australia',
+  'zoho.jp': 'Japan',
+  'zohocloud.ca': 'Canada',
+  'zoho.sa': 'Saudi Arabia',
+  'zoho.uk': 'United Kingdom',
+  'zoho.com.cn': 'China'
+}
+
+/**
+ * Zoho matches the redirect address exactly, port included: the app registers this one, and the
+ * worker listens on this port (when it is taken, the panel takes the address by hand).
+ */
+export const ZOHO_PORT = 47913
+export const ZOHO_REDIRECT = `http://localhost:${ZOHO_PORT}/`
+
+/** A known Zoho region, or null: the token goes nowhere else. */
+export function zohoRegion(value: string | null | undefined): string | null {
+  return value && Object.hasOwn(ZOHO_REGIONS, value) ? value : null
+}
+
+/**
+ * The region of the account that signed in: Zoho names its accounts server in the redirect
+ * (`accounts-server=https://accounts.zoho.eu`) when it is not the app's own. Only a known one.
+ */
+export function zohoRegionFrom(redirect: string, fallback: string): string {
+  try {
+    const server = new URL(redirect.trim()).searchParams.get('accounts-server')
+    if (!server) return fallback
+    const u = new URL(server)
+    const region = u.protocol === 'https:' && u.hostname.startsWith('accounts.') && !u.port ? zohoRegion(u.hostname.slice('accounts.'.length)) : null
+    if (!region) throw fail('invalid_params', 'The sign-in came back from an unknown Zoho server. Start again.')
+    return region
+  } catch (e) {
+    if ((e as Fail).code) throw e
+    return fallback
+  }
+}
+
+const ENDPOINTS: Record<Exclude<OAuthProvider, 'zoho'>, { auth: string; token: string; scopes: string[] }> = {
   gmail: {
     auth: 'https://accounts.google.com/o/oauth2/v2/auth',
     token: 'https://oauth2.googleapis.com/token',
@@ -52,6 +106,14 @@ const ENDPOINTS: Record<OAuthProvider, { auth: string; token: string; scopes: st
   }
 }
 
+/** Where a provider signs in and renews; Zoho's depend on the region. */
+function endpoints(provider: OAuthProvider, region: string | undefined): { auth: string; token: string; scopes: string[]; sep: string } {
+  if (provider !== 'zoho') return { ...ENDPOINTS[provider], sep: ' ' }
+  const r = zohoRegion(region)
+  if (!r) throw fail('invalid_params', 'This Zoho login app has no region. Edit it and pick where it was made.')
+  return { auth: `https://accounts.${r}/oauth/v2/auth`, token: `https://accounts.${r}/oauth/v2/token`, scopes: ZOHO_SCOPES, sep: ',' }
+}
+
 const b64url = (buf: Buffer) => buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 
 export type Flow = {
@@ -61,35 +123,37 @@ export type Flow = {
   state: string
   redirectUri: string
   url: string
+  /** Zoho: the app's region, where the sign-in started. */
+  region?: string
 }
 
 /**
  * The browser address for a sign-in. Google wants 127.0.0.1 with the port; Microsoft matches the
- * registered http://localhost on any port.
+ * registered http://localhost on any port; Zoho matches its one address exactly (ZOHO_REDIRECT).
  */
 export function makeFlow(provider: OAuthProvider, app: OAuthApp, port: number): Flow {
   const verifier = b64url(randomBytes(32))
   const challenge = b64url(createHash('sha256').update(verifier).digest())
   const state = b64url(randomBytes(16))
-  const redirectUri = provider === 'gmail' ? `http://127.0.0.1:${port}/` : `http://localhost:${port}/`
-  const e = ENDPOINTS[provider]
+  const redirectUri = provider === 'gmail' ? `http://127.0.0.1:${port}/` : provider === 'zoho' ? ZOHO_REDIRECT : `http://localhost:${port}/`
+  const e = endpoints(provider, app.region)
   const params = new URLSearchParams({
     client_id: app.clientId,
     response_type: 'code',
     redirect_uri: redirectUri,
-    scope: e.scopes.join(' '),
+    scope: e.scopes.join(e.sep),
     state,
     code_challenge: challenge,
     code_challenge_method: 'S256'
   })
-  if (provider === 'gmail') {
+  if (provider === 'gmail' || provider === 'zoho') {
     // A refresh token every time, so a mailbox added again keeps working.
     params.set('access_type', 'offline')
     params.set('prompt', 'consent')
   } else {
     params.set('prompt', 'select_account')
   }
-  return { id: b64url(randomBytes(9)), provider, verifier, state, redirectUri, url: `${e.auth}?${params}` }
+  return { id: b64url(randomBytes(9)), provider, verifier, state, redirectUri, url: `${e.auth}?${params}`, ...(provider === 'zoho' ? { region: app.region } : {}) }
 }
 
 /** The code from the address the browser landed on, checked against the flow's state. */
@@ -110,11 +174,12 @@ export function codeFrom(flow: Flow, redirect: string): string {
 }
 
 async function tokenCall(provider: OAuthProvider, app: OAuthApp, body: Record<string, string>): Promise<Tokens & { idToken?: string }> {
+  const url = endpoints(provider, app.region).token
   const form = new URLSearchParams({ client_id: app.clientId, ...body })
   if (app.clientSecret) form.set('client_secret', app.clientSecret)
   let response: Response
   try {
-    response = await fetch(ENDPOINTS[provider].token, {
+    response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: form,
@@ -125,10 +190,11 @@ async function tokenCall(provider: OAuthProvider, app: OAuthApp, body: Record<st
     throw fail('unavailable', `Cannot reach the sign-in server: ${(error as Error).message}`)
   }
   const json = (await response.json().catch(() => ({}))) as Record<string, unknown>
-  if (!response.ok) {
+  // Zoho answers 200 with {"error": …} when it refuses.
+  if (!response.ok || (typeof json.error === 'string' && !json.access_token)) {
     const why = String(json.error_description ?? json.error ?? response.status).split('\n')[0].slice(0, 300)
     // invalid_grant: the refresh token was revoked or expired. The mailbox must sign in again.
-    const code = json.error === 'invalid_grant' ? 'not_permitted' : 'action_failed'
+    const code = json.error === 'invalid_grant' || json.error === 'invalid_code' ? 'not_permitted' : 'action_failed'
     throw fail(code, `Sign-in failed: ${why}`, response.status)
   }
   return {
@@ -139,8 +205,9 @@ async function tokenCall(provider: OAuthProvider, app: OAuthApp, body: Record<st
   }
 }
 
-export function exchange(flow: Flow, app: OAuthApp, code: string) {
-  return tokenCall(flow.provider, app, {
+/** `region`: Zoho, where the account lives (its token server); the app's own by default. */
+export function exchange(flow: Flow, app: OAuthApp, code: string, region?: string) {
+  return tokenCall(flow.provider, region ? { ...app, region } : app, {
     grant_type: 'authorization_code',
     code,
     redirect_uri: flow.redirectUri,
@@ -149,8 +216,9 @@ export function exchange(flow: Flow, app: OAuthApp, code: string) {
   })
 }
 
-export function refresh(provider: OAuthProvider, app: OAuthApp, refreshToken: string) {
-  return tokenCall(provider, app, {
+/** `region`: Zoho, where the account lives. */
+export function refresh(provider: OAuthProvider, app: OAuthApp, refreshToken: string, region?: string) {
+  return tokenCall(provider, region ? { ...app, region } : app, {
     grant_type: 'refresh_token',
     refresh_token: refreshToken,
     ...(provider === 'outlook' ? { scope: OUTLOOK_SCOPES.join(' ') } : {})
@@ -176,7 +244,9 @@ export async function listen(
   onRedirect: (url: string) => Promise<string | null>,
   log: (m: string) => void,
   /** Whether a request belongs to this sign-in (its state); others get a 404 and change nothing. */
-  accepts: (params: URLSearchParams) => boolean
+  accepts: (params: URLSearchParams) => boolean,
+  /** A fixed port (Zoho); 0 = any free one. */
+  fixedPort = 0
 ): Promise<Listener | null> {
   let http: typeof import('node:http')
   try {
@@ -232,7 +302,12 @@ export async function listen(
       })
     })
   try {
-    const port = await start('127.0.0.1', 0)
+    // A fixed port may still be held a moment by the sign-in just closed: one more try.
+    const port = await start('127.0.0.1', fixedPort).catch(async (e: Error) => {
+      if (!fixedPort) throw e
+      await new Promise((r) => setTimeout(r, 400))
+      return start('127.0.0.1', fixedPort)
+    })
     // ::1 on the same port is a bonus: a machine without IPv6 just skips it.
     await start('::1', port).catch((e: Error) => log(`no ::1 listener: ${e.message}`))
     // Ten minutes to sign in, then the port closes.

@@ -384,7 +384,8 @@ async function saveApp() {
   if (!f || busy()) return
   const input = { provider: f.provider, label: f.label, clientId: f.locked ? '' : f.clientId }
   if (f.id) input.id = f.id
-  if (f.provider === 'gmail' && f.clientSecret) input.clientSecret = f.clientSecret
+  if (f.provider !== 'outlook' && f.clientSecret) input.clientSecret = f.clientSecret
+  if (f.provider === 'zoho') input.region = f.region
   const answer = await run(() => request('app.save', input))
   if (!answer) return
   S.state = answer
@@ -464,7 +465,20 @@ function appleSection() {
   ]
 }
 
-const newAppForm = (provider = 'gmail') => ({ provider, label: '', clientId: '', clientSecret: '' })
+const newAppForm = (provider = 'gmail') => ({ provider, label: '', clientId: '', clientSecret: '', region: 'zoho.eu' })
+
+/** Zoho's data centres: the app is made in the API console of one of them. */
+const ZOHO_REGIONS = [
+  ['zoho.eu', 'Europe (api-console.zoho.eu)'],
+  ['zoho.com', 'United States (api-console.zoho.com)'],
+  ['zoho.in', 'India (api-console.zoho.in)'],
+  ['zoho.com.au', 'Australia (api-console.zoho.com.au)'],
+  ['zoho.jp', 'Japan (api-console.zoho.jp)'],
+  ['zohocloud.ca', 'Canada (api-console.zohocloud.ca)'],
+  ['zoho.sa', 'Saudi Arabia (api-console.zoho.sa)'],
+  ['zoho.uk', 'United Kingdom (api-console.zoho.uk)'],
+  ['zoho.com.cn', 'China (api-console.zoho.com.cn)']
+]
 
 // ---------- the mail body (see mailbody.js) ----------
 
@@ -1247,7 +1261,8 @@ function composeScreen() {
   )
 }
 
-const appName = (a) => `${a.provider === 'gmail' ? 'Google' : 'Microsoft'} · ${a.label}`
+const kindName = (provider) => (provider === 'gmail' ? 'Google' : provider === 'zoho' ? 'Zoho' : 'Microsoft')
+const appName = (a) => `${kindName(a.provider)} · ${a.label}`
 
 /** The start of a client ID, enough to tell two apps apart (Google ids all end the same way). */
 const idTail = (id) => (id.length > 20 ? `${id.slice(0, 20)}…` : id)
@@ -1280,7 +1295,7 @@ function appForm() {
       : h(
           'div',
           { class: 'seg', role: 'radiogroup', 'aria-label': 'Kind' },
-          ['gmail', 'outlook'].map((p) =>
+          ['gmail', 'outlook', 'zoho'].map((p) =>
             h(
               'button',
               {
@@ -1289,17 +1304,32 @@ function appForm() {
                 'aria-checked': String(f.provider === p),
                 onclick: () => ((f.provider = p), render())
               },
-              p === 'gmail' ? 'Google' : 'Microsoft'
+              kindName(p)
             )
           )
         ),
-    input('Name', 'label', { placeholder: f.provider === 'gmail' ? 'e.g. Personal, Acme Workspace' : 'e.g. Outlook' }),
+    input('Name', 'label', { placeholder: f.provider === 'gmail' ? 'e.g. Personal, Acme Workspace' : f.provider === 'zoho' ? 'e.g. Zoho' : 'e.g. Outlook' }),
+    f.provider === 'zoho'
+      ? h(
+          'label',
+          { class: 'c-row' },
+          h('span', { class: 'k wide' }, 'Region'),
+          h(
+            'select',
+            { class: 'c-input', key: 'app-region', onchange: (e) => (f.region = e.target.value) },
+            ZOHO_REGIONS.map(([value, label]) => h('option', { value, selected: f.region === value }, label))
+          )
+        )
+      : null,
     // Tokens belong to the client ID: with mailboxes on it, only the name and secret can change.
     f.locked ? null : input('Client ID', 'clientId', { placeholder: editing ? 'leave empty to keep' : '' }),
-    f.provider === 'gmail'
+    f.provider !== 'outlook'
       ? input('Client secret', 'clientSecret', { secret: true, placeholder: editing ? 'leave empty to keep' : '' })
       : null,
     f.locked ? h('p', { class: 'hint' }, 'Its mailboxes are tied to this client ID. To use another one, remove them first.') : null,
+    f.provider === 'zoho'
+      ? h('p', { class: 'hint' }, 'In the Zoho API console: a "Server-based Application" with the redirect URI http://localhost:47913/ exactly.')
+      : null,
     h('p', { class: 'hint' }, 'The README of the plugin has the steps. The secret goes to the keychain; the panel never shows it again.'),
     h(
       'div',
@@ -1331,7 +1361,7 @@ function appRow(a) {
       h(
         'div',
         { class: 'sub' },
-        `${idTail(a.clientId)} · ${users} mailbox${users === 1 ? '' : 'es'}`,
+        `${idTail(a.clientId)}${a.region ? ` · ${a.region}` : ''} · ${users} mailbox${users === 1 ? '' : 'es'}`,
         a.hasSecret ? null : h('span', { class: 'bad' }, ' · client secret missing')
       )
     ),
@@ -1341,7 +1371,7 @@ function appRow(a) {
       h(
         'button',
         { class: 'btn primary', disabled: busy() || !a.hasSecret, onclick: () => startSignIn(a) },
-        a.provider === 'gmail' ? 'Add Gmail' : 'Add Outlook'
+        a.provider === 'gmail' ? 'Add Gmail' : a.provider === 'zoho' ? 'Add Zoho Mail' : 'Add Outlook'
       ),
       h(
         'button',
@@ -1355,7 +1385,8 @@ function appRow(a) {
               saved: appName(a),
               locked: users > 0,
               clientId: '',
-              clientSecret: ''
+              clientSecret: '',
+              region: a.region ?? 'zoho.eu'
             }
             render()
           }
@@ -1414,7 +1445,7 @@ function accountsScreen() {
           class: 'field',
           key: 'flow-paste',
           keep: true,
-          placeholder: 'http://127.0.0.1:…/?code=…',
+          placeholder: S.flow.provider === 'zoho' ? 'http://localhost:47913/?code=…' : 'http://127.0.0.1:…/?code=…',
           value: S.flow.paste,
           oninput: (e) => (S.flow.paste = e.target.value),
           onkeydown: (e) => e.key === 'Enter' && finishSignIn()

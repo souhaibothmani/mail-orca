@@ -1,6 +1,6 @@
-// Gmail (Gmail API) and Outlook (Microsoft Graph) behind one shape, so the worker does not care.
+// Gmail (Gmail API), Outlook (Microsoft Graph) and Zoho Mail behind one shape, so the worker does not care.
 import { INLINE_IMAGE_BYTES } from './images'
-import { buildRaw, decodeHeader, fromBase64Url, htmlToText, parseAddresses, quote, toBase64Url } from './mime'
+import { buildRaw, decodeHeader, fromBase64Url, htmlToText, parseAddresses, parseMessage, quote, toBase64Url } from './mime'
 import { fail } from './oauth'
 import type { MailFull, MailSummary, Person } from './protocol'
 
@@ -403,8 +403,245 @@ export function outlook(accountId: string, http: Http): MailApi {
   }
 }
 
+// ---------- Zoho Mail ----------
+
+/** Zoho Mail's API host, from its data centre (zoho.eu → https://mail.zoho.eu). */
+export const zohoMailHost = (region: string) => `https://mail.${region}`
+
+/** Whether a URL is Zoho Mail's API: its own token header, and ids too long for a JS number. */
+export const isZohoMail = (url: string) => /^https:\/\/mail\.zoho(?:cloud)?\.[a-z.]+\/api\//.test(url)
+
 /**
- * Longest wait for one call to Google or Microsoft. A request usually needs a token renewal and
+ * JSON with every whole number of 16 digits or more (outside strings) read as a string: Zoho's
+ * message ids are longer than a JS number keeps exact (1796371255378014300).
+ */
+export function parseJsonLongIds(text: string): unknown {
+  let out = ''
+  let from = 0
+  let inString = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (inString) {
+      if (c === '\\') i++
+      else if (c === '"') inString = false
+      continue
+    }
+    if (c === '"') {
+      inString = true
+      continue
+    }
+    if ((c >= '0' && c <= '9') || c === '-') {
+      let j = i + 1
+      while (j < text.length && /[0-9.eE+-]/.test(text[j])) j++
+      const num = text.slice(i, j)
+      if (/^-?\d{16,}$/.test(num)) {
+        out += `${text.slice(from, i)}"${num}"`
+        from = j
+      }
+      i = j - 1
+    }
+  }
+  return JSON.parse(out + text.slice(from))
+}
+
+type ZEnvelope<T> = { status?: { code?: number; description?: string }; data?: T }
+type ZMail = {
+  messageId?: string | number
+  folderId?: string | number
+  threadId?: string | number
+  subject?: string
+  sender?: string
+  fromAddress?: string
+  toAddress?: string
+  ccAddress?: string
+  summary?: string
+  receivedTime?: string | number
+  receivedtime?: string | number
+  status?: string | number
+  hasAttachment?: string | number | boolean
+}
+
+/** A row id: folder and message, as Zoho reads a mail by both (`<folderId>_<messageId>`). */
+const zohoIds = (id: string) => {
+  const m = /^(\d+)_(\d+)$/.exec(id)
+  if (!m) throw fail('conflict', 'This mail is no longer there.', 404)
+  return { folder: m[1], message: m[2] }
+}
+
+/** Zoho's addresses come HTML-escaped ("&lt;a@b.c&gt;"); "Not Provided" is none. */
+const zohoPeople = (value: string | undefined) =>
+  parseAddresses(unescapeSnippet(value ?? '')).filter((p) => p.email.includes('@'))
+
+export function zohoSummary(accountId: string, m: ZMail): MailSummary | null {
+  const message = String(m.messageId ?? '')
+  const folder = String(m.folderId ?? '')
+  if (!/^\d+$/.test(message) || !/^\d+$/.test(folder)) return null
+  const email = unescapeSnippet(m.fromAddress ?? '').trim()
+  const name = unescapeSnippet(m.sender ?? '').trim()
+  return {
+    accountId,
+    id: `${folder}_${message}`,
+    threadId: m.threadId ? String(m.threadId) : message,
+    from: { name: name === email ? '' : name, email },
+    subject: unescapeSnippet(m.subject ?? ''),
+    snippet: unescapeSnippet(m.summary ?? ''),
+    date: Number(m.receivedTime ?? m.receivedtime) || 0,
+    // The list says "0" (unread) or "1"; the search says "unread" or "read".
+    unread: m.status === '0' || m.status === 0 || m.status === 'unread',
+    attachments: m.hasAttachment === '1' || m.hasAttachment === 1 || m.hasAttachment === true || m.hasAttachment === 'true'
+  }
+}
+
+/** The search words as Zoho's search key: its own syntax (sender:, subject:, has:…) passes as is. */
+export function zohoSearchKey(query: string): string | null {
+  const q = query.trim()
+  if (/(^|::|\s)(entire|content|sender|to|cc|subject|fileName|fileContent|has|in|label|fromDate|toDate|inclspamtrash):\S/i.test(q)) return q
+  // Every word, anywhere in the mail ("::" is Zoho's AND); quotes and colons would change the meaning.
+  const words = q.replace(/["':]+/g, ' ').split(/\s+/).filter(Boolean)
+  return words.length ? words.map((w) => `entire:${w}`).join('::') : null
+}
+
+/** Each Zoho mailbox's Inbox folder id, read once (a failure is tried again later). */
+const zohoInbox = new Map<string, Promise<string>>()
+/** The last raw message read, per mailbox: opening, its images and its files read it once. */
+const zohoRaw = new Map<string, { id: string; at: number; raw: Promise<string> }>()
+const RAW_KEPT_MS = 2 * 60_000
+
+export function zoho(accountId: string, zohoAccountId: string, region: string, me: Person, http: Http): MailApi {
+  const base = `${zohoMailHost(region)}/api/accounts/${encodeURIComponent(zohoAccountId)}`
+  const data = async <T>(method: string, url: string, body?: unknown, timeoutMs?: number) =>
+    (await http<ZEnvelope<T>>(method, url, body, undefined, timeoutMs))?.data
+  const inbox = () => {
+    let id = zohoInbox.get(accountId)
+    if (!id) {
+      id = data<{ folderId?: string | number; folderType?: string }[]>('GET', `${base}/folders`).then((list) => {
+        const found = (list ?? []).find((f) => f.folderType === 'Inbox')?.folderId
+        if (!found) throw fail('action_failed', 'Zoho Mail did not name an Inbox folder.')
+        return String(found)
+      })
+      id.catch(() => zohoInbox.delete(accountId))
+      zohoInbox.set(accountId, id)
+    }
+    return id
+  }
+  /** A change to one mail: the id goes in as a number, as Zoho reads it (a string would round it). */
+  const update = (mode: string, id: string) =>
+    http('PUT', `${base}/updatemessage`, `{"mode":${JSON.stringify(mode)},"messageId":[${zohoIds(id).message}]}`).then(() => undefined)
+  /** The mail's whole source: text, HTML, files and images, as Apple Mail gives it. */
+  const raw = (id: string): Promise<string> => {
+    const kept = zohoRaw.get(accountId)
+    if (kept && kept.id === id && Date.now() - kept.at < RAW_KEPT_MS) return kept.raw
+    const { message } = zohoIds(id)
+    const got = data<{ content?: string }>('GET', `${base}/messages/${message}/originalmessage`, undefined, FILE_CALL_MS).then((d) => {
+      if (typeof d?.content !== 'string') throw fail('action_failed', 'Zoho Mail gave no source for this mail.')
+      return d.content
+    })
+    got.catch(() => {
+      if (zohoRaw.get(accountId)?.raw === got) zohoRaw.delete(accountId)
+    })
+    zohoRaw.set(accountId, { id, at: Date.now(), raw: got })
+    return got
+  }
+  const search = async (key: string, limit: number) => {
+    // Without receivedTime Zoho leaves out the last two minutes.
+    const url = `${base}/messages/search?searchKey=${encodeURIComponent(key)}&start=1&limit=${limit}&receivedTime=${Date.now() + 60_000}`
+    return (await data<ZMail[]>('GET', url)) ?? []
+  }
+  return {
+    async list(cursor) {
+      const folder = await inbox()
+      const start = cursor && /^\d+$/.test(cursor) ? Number(cursor) : 1
+      const rows = (await data<ZMail[]>('GET', `${base}/messages/view?folderId=${folder}&start=${start}&limit=${PAGE_SIZE}`)) ?? []
+      const mails = rows.map((m) => zohoSummary(accountId, m)).filter((m): m is MailSummary => m !== null)
+      return { mails, next: rows.length >= PAGE_SIZE ? String(start + PAGE_SIZE) : null }
+    },
+    async unread() {
+      // Zoho's folders carry no count: the unread mails themselves, up to 200.
+      const folder = await inbox()
+      const rows = await data<ZMail[]>('GET', `${base}/messages/view?folderId=${folder}&status=unread&start=1&limit=200`)
+      return rows ? rows.length : null
+    },
+    async get(id) {
+      const { folder, message } = zohoIds(id)
+      const [source, details] = await Promise.all([raw(id), data<ZMail>('GET', `${base}/folders/${folder}/messages/${message}/details`)])
+      const p = parseMessage(source)
+      const h = p.headers
+      const summary = details ? zohoSummary(accountId, { ...details, folderId: folder, messageId: message }) : null
+      const full: MailFull = {
+        accountId,
+        id,
+        threadId: summary?.threadId ?? message,
+        from: parseAddresses(h.from)[0] ?? summary?.from ?? { name: '', email: '' },
+        subject: decodeHeader(h.subject ?? '') || (summary?.subject ?? ''),
+        snippet: summary?.snippet ?? '',
+        date: summary?.date || Date.parse(h.date ?? '') || 0,
+        unread: summary?.unread ?? false,
+        attachments: p.files.length > 0,
+        to: parseAddresses(h.to),
+        cc: parseAddresses(h.cc),
+        replyTo: parseAddresses(h['reply-to']),
+        html: p.html,
+        text: p.html === null ? (p.text ?? '') : p.text,
+        messageId: h['message-id'] ?? null,
+        references: h.references ?? null,
+        files: p.files
+      }
+      return full
+    },
+    setRead: (id, read) => update(read ? 'markAsRead' : 'markAsUnread', id),
+    // Zoho's own Archive: the mail leaves the Inbox list and stays findable.
+    archive: (id) => update('archiveMails', id),
+    async send(mail, draft) {
+      const original = mail.reply?.mail
+      // The quote is written here, as for Gmail.
+      const text = original ? `${mail.text}\n\n${quote(original, original.text ?? htmlToText(original.html ?? ''))}` : mail.text
+      const body: Record<string, string> = { fromAddress: me.email, subject: mail.subject, content: text, mailFormat: 'plaintext' }
+      if (mail.to.length) body.toAddress = mail.to.map((p) => p.email).join(',')
+      if (mail.cc.length) body.ccAddress = mail.cc.map((p) => p.email).join(',')
+      if (draft) {
+        // A reply's draft names the mail it answers, so it stays in the thread when sent.
+        if (original?.messageId) {
+          body.inReplyTo = original.messageId.trim()
+          body.refHeader = `${original.references ?? ''} ${original.messageId}`.trim().replace(/\s+/g, ' ')
+        }
+        await http('POST', `${base}/messages`, { ...body, mode: 'draft' }, undefined, SEND_CALL_MS)
+      } else if (original) {
+        await http('POST', `${base}/messages/${zohoIds(original.id).message}`, { ...body, action: 'reply' }, undefined, SEND_CALL_MS)
+      } else {
+        await http('POST', `${base}/messages`, body, undefined, SEND_CALL_MS)
+      }
+    },
+    async searchMail(query, limit, known) {
+      const key = zohoSearchKey(query)
+      if (!key) return []
+      // Spam and Trash stay out unless the search asks (inclspamtrash:true).
+      const rows = await search(key, limit)
+      return rows.map((m) => zohoSummary(accountId, m)).flatMap((m) => (m ? [known.get(m.id) ?? m] : []))
+    },
+    async searchPeople(query) {
+      const key = zohoSearchKey(query.replace(/(^|\s)[-+]+/g, '$1'))
+      if (!key) return []
+      const rows = await search(key, 10)
+      return rows.flatMap((m) => [...zohoPeople(m.sender && m.fromAddress ? `"${unescapeSnippet(m.sender).replace(/["\\]/g, '')}" <${m.fromAddress}>` : m.fromAddress), ...zohoPeople(m.toAddress), ...zohoPeople(m.ccAddress)])
+    },
+    async attachment(id, index, cap) {
+      const p = parseMessage(await raw(id), { files: true })
+      const file = p.files[index]
+      const bytes = p.fileData?.[index]
+      if (!file || !bytes || file.size > cap) return null
+      return { name: file.name, type: bytes.type, base64: bytes.base64 }
+    },
+    async inlineImages(id, cap) {
+      const out: Record<string, string> = {}
+      let budget = INLINE_IMAGE_BYTES
+      for (const [cid, img] of Object.entries(parseMessage(await raw(id), { inline: true }).inline)) if (img.size <= cap && (budget -= img.size) >= 0) out[cid] = img.base64
+      return out
+    }
+  }
+}
+
+/**
+ * Longest wait for one call to Google, Microsoft or Zoho. A request usually needs a token renewal and
  * the call (24 s at most); requests that may chain more answer early instead (worker: within,
  * settle), as Orca ends a panel request after 30 s.
  */
@@ -432,17 +669,20 @@ export async function call<T>(
     response = await fetch(url, {
       method,
       headers: {
-        Authorization: `Bearer ${token}`,
+        // Zoho Mail wants its own word in front of the token.
+        Authorization: `${isZohoMail(url) ? 'Zoho-oauthtoken' : 'Bearer'} ${token}`,
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         ...headers
       },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      // A string is JSON already written (Zoho's long ids go in as numbers).
+      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs)
     })
   } catch (error) {
     throw fail('unavailable', `Cannot reach the mail server: ${(error as Error).message}`)
   }
-  if (response.status === 401) throw fail('expired', 'The mail server refused the token (401).', 401)
+  // Zoho may say a token is bad with another status: its error code tells.
+  if (response.status === 401 || (isZohoMail(url) && !response.ok && /INVALID_OAUTHTOKEN/.test(await response.clone().text().catch(() => '')))) throw fail('expired', 'The mail server refused the token (401).', 401)
   if (response.status === 429) throw fail('rate_limited', 'Too many calls to the mail server. Wait a minute, then try again.', 429)
   if (response.status === 404) throw fail('conflict', 'This mail is no longer there.', 404)
   if (!response.ok) {
@@ -450,5 +690,6 @@ export async function call<T>(
     throw fail('action_failed', `The mail server answered ${response.status}${text ? `: ${text}` : ''}`, response.status)
   }
   const text = await response.text()
-  return (text ? JSON.parse(text) : null) as T
+  if (!text) return null as T
+  return (isZohoMail(url) ? parseJsonLongIds(text) : JSON.parse(text)) as T
 }

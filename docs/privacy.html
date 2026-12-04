@@ -30,12 +30,13 @@
         <code>https://www.googleapis.com/auth/gmail.modify</code> and your basic profile (email address and
         name). With them it reads the messages in your inbox, marks them read or unread, archives them, sends
         the replies and messages you write, and saves your drafts. For a Microsoft account it uses the
-        equivalent Microsoft Graph permissions (Mail.ReadWrite, Mail.Send, User.Read).
+        equivalent Microsoft Graph permissions (Mail.ReadWrite, Mail.Send, User.Read). For a Zoho account it uses
+        the Zoho Mail scopes ZohoMail.accounts.READ, ZohoMail.folders.READ and ZohoMail.messages.ALL.
       </p>
 
       <h2>Where the data goes</h2>
       <ul>
-        <li>Mail is fetched directly from Google or Microsoft to your computer and shown in Orca. It is not sent to any other server.</li>
+        <li>Mail is fetched directly from Google, Microsoft or Zoho to your computer and shown in Orca. It is not sent to any other server.</li>
         <li>The sign-in (refresh token) is stored in your computer's keychain. A short list of recent inbox rows and of people you exchanged mail with is stored in the plugin's local storage, so the inbox shows at once. Nothing of this leaves your computer.</li>
         <li>Images inside a mail are downloaded by the plugin from the address the sender put in the mail, so they can be shown.</li>
         <li>Orca Mail has no analytics, no advertising and no tracking. Its authors never see your data.</li>
