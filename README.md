@@ -24,7 +24,7 @@ Gmail, Outlook and Zoho Mail in Orca's right sidebar. Every inbox in one list, o
    Gmail or Outlook. A reply quotes the original under your text and stays in its thread.
 4. **Mailboxes**: your mailboxes (click a mailbox's dot to choose its colour), and your **login
    apps** (the setup below). Each login app has its
-   own **Add Gmail** / **Add Outlook** / **Add Zoho Mail** button, **Edit** and **Remove**.
+   own **Sign in**, **Edit** and **Remove**, under its kind in **Add a mailbox**.
 
 **Archive** means what it means in each mailbox: in Gmail the mail leaves the Inbox (it stays in All
 Mail); in Outlook it moves to the Archive folder; in Zoho Mail it gets Zoho's own Archive mark (it
@@ -144,7 +144,7 @@ that list, the Orca build itself does not allow controlling other apps: then thi
 
 1. **Mailboxes → Add a mailbox**: pick **Gmail**, **Outlook**, **Zoho Mail**, or (on a Mac)
    **Apple Mail** for any account already in Mail.
-2. A login app of that kind already there: **Sign in with "…"**. Else the setup opens:
+2. A login app of that kind already there: **Sign in** on it. Else the setup opens:
    - **Let Claude do it**: **Copy the prompt**, open the console in Chrome, open Claude in Chrome
      (the browser extension) and paste it. Claude makes the login app with the exact values
      (redirect, scopes, home page) and gives you the client ID (and secret).
@@ -161,9 +161,9 @@ that list, the Orca build itself does not allow controlling other apps: then thi
    the account in Mail on this Mac, then **Look in Apple Mail → Add**. **With a Microsoft login
    app**: as above.
 6. Each mailbox's refresh token stays in the OS keychain (plugin storage when the machine has no
-   keychain). **Remove** forgets it; the mailbox itself is not touched. Under **Login apps**,
-   **Edit** changes an app's name, client ID or secret (empty fields keep the old value); an app
-   with mailboxes cannot be removed.
+   keychain). **Remove** forgets it; the mailbox itself is not touched. Each login app shows
+   under its kind in **Add a mailbox**: **Edit** changes its name, client ID or secret (empty
+   fields keep the old value); an app with mailboxes cannot be removed.
 
 From 0.1, the single setup becomes two login apps, "Google" and "Microsoft", on the first start;
 mailboxes added before keep working with them.
