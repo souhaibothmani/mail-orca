@@ -31,6 +31,7 @@ const VIEW_KEY = 'mail.view'
 
 const ICONS = {
   search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  sent: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>',
   back: '<path d="m12 19-7-7 7-7"/><path d="M19 12H5"/>',
   refresh:
     '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>',
@@ -141,7 +142,14 @@ const S = {
   colorMenu: null,
   /** Suggestions under To or Cc: { key, items, index } */
   suggest: null,
-  loadingMore: false
+  loadingMore: false,
+  /** Which folder the list shows: 'inbox', or 'sent' (the paper plane on top). */
+  folder: 'inbox',
+  /** The open mail came from the Sent list. */
+  mailFromSent: false,
+  /** The Sent folders as last read ({ boxes, loadedAt }), and whether a read is on its way. */
+  sent: null,
+  sentLoading: false
 }
 
 const accounts = () => S.state?.accounts ?? []
@@ -329,10 +337,12 @@ async function openRequest(ref) {
   }
 }
 
-async function openMail(row) {
+async function openMail(row, fromSent = false) {
   // Opened lately: shown at once from its kept body; the worker is still asked (it marks it read).
   const had = bodies.get(mailKey(row))
   S.mail = had ? { ...had.mail, unread: false } : { ...row, to: [], cc: [], replyTo: [], html: null, text: null, files: [] }
+  // A mail of the Sent folder: nothing to archive or mark, and Back says "Sent".
+  S.mailFromSent = fromSent
   S.bodyEl = had ? had.el : null
   S.mailLoading = !had
   go('mail')
@@ -344,6 +354,7 @@ async function openMail(row) {
   S.mailLoading = false
   if (answer) {
     S.mail = answer.mail
+    if (fromSent) S.mail = { ...S.mail, unread: false }
     const kept = bodies.get(mailKey(row))
     if (!kept) S.bodyEl = buildBody(answer.mail)
     keepBody(answer.mail, kept ? kept.el : S.bodyEl)
@@ -353,6 +364,73 @@ async function openMail(row) {
     return
   }
   render()
+}
+
+// ---------- Sent ----------
+
+/** Reads every mailbox's Sent folder (the worker keeps it a minute unless `fresh`). */
+let sentAgain = false
+async function loadSent(fresh = false) {
+  // One read at a time; a reason to read that comes meanwhile reads once more after it.
+  if (S.sentLoading) {
+    sentAgain = true
+    return
+  }
+  S.sentLoading = true
+  render()
+  try {
+    const answer = await run(() => request('sent.load', { fresh }))
+    if (answer) S.sent = answer
+  } finally {
+    S.sentLoading = false
+    render()
+  }
+  if (sentAgain) {
+    sentAgain = false
+    void loadSent()
+  }
+}
+
+/** The Sent folders changed (a send, a mailbox added or removed): read them again when shown. */
+function sentChanged() {
+  if (S.folder !== 'sent') {
+    S.sent = null
+    return
+  }
+  void loadSent()
+  // Outlook and Apple Mail file the sent copy a few seconds later: look again then.
+  for (const ms of [5_000, 15_000]) setTimeout(() => S.folder === 'sent' && void loadSent(), ms)
+}
+
+function toggleSent() {
+  S.folder = S.folder === 'sent' ? 'inbox' : 'sent'
+  if (S.search) closeSearch()
+  if (S.folder === 'sent') void loadSent()
+  render()
+}
+
+async function loadMoreSent() {
+  if (S.loadingMore || !S.sent) return
+  S.loadingMore = true
+  render()
+  try {
+    for (const b of S.sent.boxes.filter((x) => x.next && (S.view === ALL || x.accountId === S.view))) {
+      const answer = await run(() => request('sent.more', { accountId: b.accountId }))
+      const box = answer?.boxes[0]
+      if (box && S.sent) S.sent = { ...S.sent, boxes: S.sent.boxes.map((x) => (x.accountId === answer.only ? box : x)) }
+    }
+  } finally {
+    S.loadingMore = false
+    render()
+  }
+}
+
+/** "To: Ann, Bob +2" for a row of the Sent folder. */
+function toLabel(m) {
+  const names = (m.to ?? []).map(senderName).filter(Boolean)
+  if (!names.length) return 'To: (no recipient)'
+  const more = names.length - 2 + (m.toMore ?? 0)
+  return `To: ${names.slice(0, 2).join(', ')}${more > 0 ? ` +${more}` : ''}`
 }
 
 async function loadMore() {
@@ -429,6 +507,7 @@ async function send(draft) {
     go(back)
     openReturned()
     notify(ok.pending ? (draft ? 'Saving the draft…' : 'Sending…') : draft ? 'Draft saved in Drafts' : 'Sent')
+    if (!ok.pending && !draft) sentChanged()
   } finally {
     if (S.compose) S.compose.sending = false
     render()
@@ -690,7 +769,8 @@ function iconButton(name, title, onclick, opts = {}) {
   return h(
     'button',
     {
-      class: `icon-btn${opts.cls ? ` ${opts.cls}` : ''}`,
+      class: `icon-btn${opts.cls ? ` ${opts.cls}` : ''}${opts.on ? ' on' : ''}`,
+      'aria-pressed': opts.on === undefined ? null : String(!!opts.on),
       title,
       'aria-label': title,
       disabled: opts.disabled,
@@ -847,20 +927,20 @@ function switcher() {
   )
 }
 
-function mailRow(m) {
+function mailRow(m, sent = false) {
   const all = S.view === ALL
   return h(
     'div',
     {
-      class: `mail${m.unread ? ' unread' : ''}`,
+      class: `mail${m.unread && !sent ? ' unread' : ''}`,
       key: `m-${m.accountId}-${m.id}`,
       role: 'button',
       tabindex: '0',
-      onclick: () => openMail(m),
+      onclick: () => openMail(m, sent),
       onkeydown: (e) => {
         if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
           e.preventDefault()
-          openMail(m)
+          openMail(m, sent)
         }
       }
     },
@@ -872,19 +952,22 @@ function mailRow(m) {
         'div',
         { class: 'top' },
         all ? dot(m.accountId) : null,
-        h('span', { class: 'from' }, senderName(m.from)),
+        h('span', { class: 'from' }, sent ? toLabel(m) : senderName(m.from)),
         m.attachments ? h('span', { class: 'clip', title: 'Has attachments' }, icon('clip')) : null,
         h('span', { class: 'date' }, dateLabel(m.date))
       ),
       h('div', { class: 'subject' }, m.subject || '(no subject)'),
       m.snippet ? h('div', { class: 'snippet' }, m.snippet) : null
     ),
-    h(
-      'div',
-      { class: 'acts' },
-      iconButton(m.unread ? 'read' : 'unread', m.unread ? 'Mark as read' : 'Mark as unread', () => setRead(m, m.unread)),
-      iconButton('archive', 'Archive', () => archive(m))
-    )
+    // Sent mail: nothing to mark or archive from the row.
+    sent
+      ? null
+      : h(
+          'div',
+          { class: 'acts' },
+          iconButton(m.unread ? 'read' : 'unread', m.unread ? 'Mark as read' : 'Mark as unread', () => setRead(m, m.unread)),
+          iconButton('archive', 'Archive', () => archive(m))
+        )
   )
 }
 
@@ -898,6 +981,8 @@ let searchTimer
 /** Opens the search bar (Cmd/Ctrl+F, "/", or the magnifier) on the inbox, with the cursor in it. */
 function openSearch() {
   if (!accounts().length) return
+  // The search looks through the mailboxes, not the Sent list: the Inbox shows behind it.
+  S.folder = 'inbox'
   if (!S.search) S.search = { q: '', remote: [], loading: false, failed: [] }
   if (S.screen !== 'inbox') go('inbox')
   else render()
@@ -1017,8 +1102,12 @@ function inboxScreen() {
     'div',
     { class: 'bar' },
     switcher(),
+    S.folder === 'sent' ? h('span', { class: 'folder-chip' }, 'Sent') : null,
     iconButton('search', 'Search (Cmd/Ctrl+F)', openSearch, { disabled: list.length === 0 }),
-    iconButton('refresh', 'Refresh', () => load(true), { disabled: busy(), spin: busy() }),
+    iconButton('sent', S.folder === 'sent' ? 'Back to the Inbox' : 'Sent mail', toggleSent, { disabled: list.length === 0, on: S.folder === 'sent' }),
+    S.folder === 'sent'
+      ? iconButton('refresh', 'Refresh', () => loadSent(true), { disabled: S.sentLoading, spin: S.sentLoading })
+      : iconButton('refresh', 'Refresh', () => load(true), { disabled: busy(), spin: busy() }),
     iconButton('pencil', 'New mail', newMail, { disabled: list.length === 0 })
   )
   if (S.state && list.length === 0) {
@@ -1033,6 +1122,8 @@ function inboxScreen() {
       )
     ])
   }
+  if (S.search) return page([bar, searchBar(), banners(), searchList()])
+  if (S.folder === 'sent') return sentList(bar)
   const boxes = (S.data?.boxes ?? []).filter((b) => S.view === ALL || b.accountId === S.view)
   const problems = boxes
     .filter((b) => b.error)
@@ -1047,7 +1138,6 @@ function inboxScreen() {
     )
   const mails = mailsOf(S.data, S.view)
   const more = boxes.some((b) => b.next)
-  if (S.search) return page([bar, searchBar(), banners(), searchList()])
   return page([
     bar,
     banners(),
@@ -1063,6 +1153,29 @@ function inboxScreen() {
           { class: 'more', key: 'more', disabled: S.loadingMore, onclick: loadMore },
           S.loadingMore ? 'Loading…' : 'Load older mail'
         )
+      : null
+  ])
+}
+
+/** The Sent folders of the mailboxes shown: who each mail went to, newest first. */
+function sentList(bar) {
+  // Only mailboxes still connected: rows of a removed one would not open.
+  const boxes = (S.sent?.boxes ?? []).filter((b) => accountOf(b.accountId) && (S.view === ALL || b.accountId === S.view))
+  const problems = boxes
+    .filter((b) => b.error)
+    .map((b) => h('div', { class: 'banner warn' }, icon('alert'), h('div', { class: 'msg' }, h('b', {}, accountOf(b.accountId)?.email ?? b.accountId), ': ', b.error)))
+  const mails = mailsOf(S.sent && { ...S.sent, boxes }, S.view)
+  return page([
+    bar,
+    banners(),
+    problems,
+    !S.sent
+      ? [h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' })]
+      : mails.length === 0
+        ? h('div', { class: 'empty' }, S.sentLoading ? 'Loading sent mail…' : 'No sent mail here.')
+        : mails.map((m) => mailRow(m, true)),
+    S.sent && boxes.some((b) => b.next)
+      ? h('button', { class: 'more', key: 'more-sent', disabled: S.loadingMore, onclick: loadMoreSent }, S.loadingMore ? 'Loading…' : 'Load older sent mail')
       : null
   ])
 }
@@ -1094,20 +1207,28 @@ function mailScreen() {
     h('button', { class: 'btn', disabled: S.mailLoading || busy(), onclick: () => reply(false) }, icon('reply'), 'Reply'),
     h('button', { class: 'btn', disabled: S.mailLoading || busy(), onclick: () => reply(true) }, icon('replyAll'), 'Reply all'),
     h('div', { class: 'spacer' }),
-    iconButton('unread', 'Mark as unread', async () => {
-      await setRead(m, false)
-      go('inbox')
-    }),
-    iconButton('archive', 'Archive', async () => {
-      go('inbox')
-      await archive(m)
-    })
+    S.mailFromSent
+      ? null
+      : [
+          iconButton('unread', 'Mark as unread', async () => {
+            await setRead(m, false)
+            go('inbox')
+          }),
+          iconButton('archive', 'Archive', async () => {
+            go('inbox')
+            await archive(m)
+          })
+        ]
   )
   return page([
     h(
       'div',
       { class: 'bar' },
-      backButton(viewLabel(S.view), () => go('inbox'))
+      backButton(S.mailFromSent ? 'Sent' : viewLabel(S.view), () => {
+        // Back goes where the mail was opened from.
+        S.folder = S.mailFromSent ? 'sent' : 'inbox'
+        go('inbox')
+      })
     ),
     banners(),
     h('h1', { class: 'subject' }, m.subject || '(no subject)'),
@@ -2090,6 +2211,7 @@ document.addEventListener('click', () => {
 orca.plugin.on('accounts.changed', () => {
   // A mailbox gone keeps the same loadedAt: the whole copy is asked for.
   void loadState().then(() => load(false, true, true))
+  sentChanged()
 })
 orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
   // A hidden panel waits: it asks again when it is shown (poll on visibilitychange). Asking now
@@ -2136,6 +2258,7 @@ orca.plugin.on('mail.failed', ({ action, error, sendId, maybeSent, outgoing }) =
 orca.plugin.on('mail.sent', ({ draft, sendId }) => {
   delete S.sends[sendId]
   notify(draft ? 'Draft saved in Drafts' : 'Sent')
+  if (!draft) sentChanged()
 })
 /**
  * A notification was clicked (or shown while the panel was away): open its mail, or the inbox of

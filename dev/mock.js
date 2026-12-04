@@ -61,7 +61,7 @@ const answers = {
   'inbox.more': () => data,
   'mail.prefetch': () => ({ ok: true }),
   'mail.bodyPiece': () => ({ piece: null }),
-  'mail.open': (r) => ({ mail: full(data.boxes.flatMap((b) => b.mails).find((x) => x.id === r.id)) }),
+  'mail.open': (r) => ({ mail: full([...data.boxes, ...answers['sent.load']().boxes].flatMap((b) => b.mails).find((x) => x.id === r.id)) }),
   'mail.archive': () => ({ ok: true }),
   'mail.setRead': () => ({ ok: true }),
   'mail.replyTo': (r) => ({ to: 'Nora Vale <nora@acme.test>', cc: '', subject: 'Re: Q1 plan: numbers for Thursday' }),
@@ -71,6 +71,14 @@ const answers = {
     if (!p.id) state.apps.push({ id: `${p.provider}-new`, provider: p.provider, label: p.label, clientId: p.clientId, hasSecret: p.provider === 'outlook' || !!p.clientSecret, ...(p.region ? { region: p.region } : {}) })
     return { ...state, apps: [...state.apps] }
   },
+  'sent.load': () => ({
+    loadedAt: 2,
+    boxes: [
+      { accountId: G, unread: null, next: null, error: null, mails: [{ ...m(G, 's1', 'Sam Rivers', 'sam.rivers@example.com', 'Re: Q1 plan: numbers for Thursday', 'Looks good, two notes on tab 2', 30), unread: false, to: [{ name: 'Nora Vale', email: 'nora@acme.test' }, { name: 'Ivo Brandt', email: 'ivo@acme.test' }, { name: '', email: 'team@acme.test' }] }] },
+      { accountId: O, unread: null, next: 'p2', error: null, mails: [{ ...m(O, 's2', 'Sam Rivers', 'sam.rivers@example.org', 'Invoice 2041', 'Attached the invoice', 60 * 5), unread: false, to: [{ name: 'Accounts', email: 'billing@north.test' }] }] }
+    ]
+  }),
+  'sent.more': (r) => ({ loadedAt: 2, only: r.accountId, boxes: [{ accountId: r.accountId, unread: null, next: null, error: null, mails: [] }] }),
   'clipboard.copy': (p) => { window.__copied = p.text; return { ok: true } },
   'app.remove': () => state,
   // The mailboxes' own search: here, one older mail that is not in the loaded rows.

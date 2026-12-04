@@ -82,6 +82,7 @@ function fakeZoho() {
     if (path === '/accounts') return ok('{"data":[{"accountId":7152762000000002002,"primaryEmailAddress":"me@z.eu","displayName":"Me Z","isDefaultAccount":true}]}')
     const base = '/accounts/7152762000000002002'
     if (path === `${base}/folders`) return ok('{"data":[{"folderId":"10","folderType":"Sent"},{"folderId":"11","folderType":"Inbox"}]}')
+    if (path.startsWith(`${base}/messages/view?folderId=10&start=1`)) return ok('{"data":[{"messageId":"1796371255378014999","folderId":"10","status":"1","receivedTime":"4000","fromAddress":"me@z.eu","toAddress":"&quot;Bob&quot;&lt;bob@b.io&gt;","subject":"Sent"}]}')
     if (path.startsWith(`${base}/messages/view?folderId=11&status=unread`)) return ok(list)
     if (path.startsWith(`${base}/messages/view?folderId=11&start=1`)) return ok(list)
     if (path === `${base}/messages/1796371255378014300/originalmessage`) return ok(JSON.stringify({ data: { messageId: '1796371255378014300', content: RAW } }))
@@ -153,6 +154,8 @@ test('a Zoho mailbox: sign-in in another region, inbox, open, archive, reply, dr
   // A name with a comma stays whole.
   const doe = await worker.request('people.suggest', { accountId: acct.id, query: 'doe', remote: true, exclude: [] })
   assert.ok(doe.people.some((p) => p.email === 'ann@a.com' && p.name === 'Doe, Ann'))
+  const sentBox = await worker.request('sent.load', {})
+  assert.deepEqual(sentBox.boxes[0].mails.map((m) => [m.id, m.to?.map((p) => p.email)]), [['10_1796371255378014999', ['bob@b.io']]])
   // Every mail call carried Zoho's own token word.
   assert.ok(api.calls.filter((c) => c.url.startsWith('https://mail.zoho.eu/')).every((c) => c.auth.startsWith('Zoho-oauthtoken ')))
 })
