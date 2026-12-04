@@ -1,6 +1,6 @@
 # Mail for Orca
 
-Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailbox at a time.
+Gmail, Outlook and Zoho Mail in Orca's right sidebar. Every inbox in one list, or one mailbox at a time.
 
 1. **Inbox**: the name on top (**All inboxes**, or a mailbox) opens the switcher: All inboxes, each
    mailbox with its unread count, and **Manage mailboxes**. Rows are newest first; in All inboxes a
@@ -24,10 +24,11 @@ Gmail and Outlook in Orca's right sidebar. Every inbox in one list, or one mailb
    Gmail or Outlook. A reply quotes the original under your text and stays in its thread.
 4. **Mailboxes**: your mailboxes (click a mailbox's dot to choose its colour), and your **login
    apps** (the setup below). Each login app has its
-   own **Add Gmail** / **Add Outlook** button, **Edit** and **Remove**.
+   own **Add Gmail** / **Add Outlook** / **Add Zoho Mail** button, **Edit** and **Remove**.
 
 **Archive** means what it means in each mailbox: in Gmail the mail leaves the Inbox (it stays in All
-Mail); in Outlook it moves to the Archive folder. The plugin never deletes mail.
+Mail); in Outlook it moves to the Archive folder; in Zoho Mail it gets Zoho's own Archive mark (it
+leaves the Inbox list and stays findable). The plugin never deletes mail.
 
 ## Search
 
@@ -35,7 +36,8 @@ Mail); in Outlook it moves to the Archive folder. The plugin never deletes mail.
 one chosen in the switcher. The mails already loaded that match show at once; a moment after you
 stop typing, each mailbox's own search adds what it finds in every folder, older and archived mail
 included (Gmail's words like `from:`, `subject:` or `has:attachment` work too; Outlook leaves out
-Deleted Items and Junk, as Gmail leaves out Trash and Spam; Apple Mail searches its Inbox, every
+Deleted Items and Junk, as Gmail leaves out Trash and Spam; Zoho Mail looks for every word anywhere
+in the mail, and its own `sender:`, `subject:`, `has:attachment` work too; Apple Mail searches its Inbox, every
 word in the subject or the sender, one search at a time). Up to 25 per mailbox, newest first. Enter opens the newest, Esc
 closes the search; Back from a mail keeps it. A mailbox that does not answer within 20 s is named
 under the search box, the others still show. If Orca keeps Cmd+F for itself, use **/** or the
@@ -75,10 +77,10 @@ seen yet. Outlook costs two calls.
 ## Set up (once)
 
 The plugin signs in with OAuth, as a desktop mail app does. You need your own **login app** from
-Google and from Microsoft. You can add as many as you need: one Google login app signs in any
+Google, Microsoft or Zoho. You can add as many as you need: one Google login app signs in any
 number of Gmail mailboxes, but a Google Workspace whose admin allows only its own apps needs an
 "Internal" login app made in that Workspace. Each mailbox renews its sign-in through the login app
-it was added with. Client IDs stay in the plugin's storage, Google secrets in the OS keychain.
+it was added with. Client IDs stay in the plugin's storage, Google and Zoho secrets in the OS keychain.
 
 ### Google (Gmail and Google Workspace)
 
@@ -105,6 +107,21 @@ this client id (Admin console → Security → API controls → App access contr
    `User.Read`, `offline_access`.
 4. Copy the **Application (client) ID** from Overview. No secret is needed.
 
+### Zoho Mail
+
+1. Open the API console of the region where your Zoho account lives: https://api-console.zoho.eu
+   (Europe), https://api-console.zoho.com (United States), `.in`, `.com.au`, `.jp`, and so on.
+2. **Add Client → Server-based Applications**. Client name: "Orca Mail". Homepage URL:
+   `https://souhaibothmani.github.io/mail-orca/`. Authorized redirect URI, exactly:
+   `http://localhost:47913/`. **Create**.
+3. Copy the **Client ID** and the **Client secret**.
+4. In the panel, pick **Zoho** and the same region as the console. If you sign in mailboxes of
+   other regions with this app, turn them on in the console: **Settings → Multi-DC**.
+
+The plugin asks for `ZohoMail.accounts.READ`, `ZohoMail.folders.READ` and `ZohoMail.messages.ALL`.
+Zoho gives no unread count: the plugin counts the unread mails of the Inbox, up to 200.
+Port 47913 must be free during the sign-in; if it is not, paste the address as in step 3 below.
+
 ### Apple Mail (any account already in Mail on this Mac, Outlook.com included)
 
 When you cannot make a login app (a personal Outlook.com with no Azure access, for example), add
@@ -124,10 +141,11 @@ that list, the Orca build itself does not allow controlling other apps: then thi
 
 ### In the panel
 
-1. **Mailboxes → + New login app**: pick Google or Microsoft, give it a name (for example
-   "Personal" or "Acme Workspace"), paste the client ID (and for Google the client secret).
+1. **Mailboxes → + New login app**: pick Google, Microsoft or Zoho, give it a name (for example
+   "Personal" or "Acme Workspace"), paste the client ID (and for Google and Zoho the client
+   secret; for Zoho also pick the region).
    **Add login app**. Repeat for each login app.
-2. On a login app, **Add Gmail** or **Add Outlook**. The browser opens; sign in and allow access.
+2. On a login app, **Add Gmail**, **Add Outlook** or **Add Zoho Mail**. The browser opens; sign in and allow access.
 3. The browser comes back to a local address (`http://127.0.0.1:…` or `http://localhost:…`) that
    the plugin listens on for 10 minutes, and says "Mailbox connected". If the browser shows "can't
    connect" instead, copy the whole address from its address bar into the panel and press
@@ -172,7 +190,9 @@ open the panel.
 - `src/worker.ts`: the only part that calls Google and Microsoft. It runs on the machine where the
   Orca app runs (your desktop), not on an SSH host.
 - `src/oauth.ts`: PKCE sign-in and the one-shot local server for the browser's return.
-- `src/providers.ts`: Gmail API and Microsoft Graph behind one shape.
+- `src/providers.ts`: Gmail API, Microsoft Graph and Zoho Mail's API behind one shape. Zoho's
+  message ids are longer than a JS number keeps exact: its JSON is read with them as strings,
+  and they go back as numbers. A Zoho mail is opened from its raw source, parsed in `src/mime.ts`.
 - `src/applemail.ts`: Apple Mail through `osascript`, behind the same shape; `src/mime.ts` parses
   the raw messages it gives.
 - `src/mime.ts`: addresses, encoded headers, the raw message Gmail sends, reply quoting.
@@ -185,14 +205,14 @@ open the panel.
   all mailboxes and stays after you remove one.
 - Suggestions for colleagues you never exchanged mail with: that needs the Google directory or
   Microsoft people permissions, and a new sign-in of each mailbox.
-- Search, folders other than the Inbox, labels, adding attachments, forwarding.
+- Folders other than the Inbox, labels, adding attachments, forwarding.
 - HTML in what you write: mail goes out as plain text.
 - Work or school Microsoft 365 mailboxes may need their admin to approve the app.
 
 ## Develop
 
 ```sh
-orca plugin test .        # mime, panel logic, and the worker over a fake Gmail and Outlook
+orca plugin test .        # mime, panel logic, and the worker over a fake Gmail, Outlook and Zoho
 orca plugin validate .
 orca plugin dev watch .   # load into Orca, reload on save
 python3 -m http.server 8790 --bind 127.0.0.1 --directory .   # dev/harness.html with dev/mock.js

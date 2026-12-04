@@ -6,7 +6,7 @@ declare module 'orca' {
     /** The connected mailboxes and the login apps. */
     'accounts.list': { output: AccountsState }
     /**
-     * Adds a login app (from Google Cloud or Microsoft Entra), or changes one (`id`). On a change,
+     * Adds a login app (Google Cloud, Microsoft Entra or Zoho API console), or changes one (`id`). On a change,
      * an empty client ID or secret keeps the old one.
      */
     'app.save': { input: AppInput; output: AccountsState }
@@ -87,7 +87,7 @@ declare module 'orca' {
 }
 
 /** applemail: an account of Apple Mail on the Mac that runs Orca, driven through Mail itself. */
-export type Provider = 'gmail' | 'outlook' | 'applemail'
+export type Provider = 'gmail' | 'outlook' | 'zoho' | 'applemail'
 
 export type Account = {
   /** provider + ':' + email, e.g. gmail:me@gmail.com. */
@@ -104,6 +104,9 @@ export type Account = {
   mailAccount?: string
   /** New mail of this mailbox shows a notification. */
   notify?: boolean
+  /** Zoho only: its data centre (e.g. "zoho.eu") and its account id in Zoho Mail. */
+  region?: string
+  zohoAccountId?: string
 }
 
 /** Where a notification leads: a mail, or a mailbox's inbox (several new mails). */
@@ -119,8 +122,10 @@ export type LoginApp = {
   /** The name you gave it, e.g. "Personal" or "Acme Workspace". */
   label: string
   clientId: string
-  /** Google needs a secret; Microsoft does not. */
+  /** Google and Zoho need a secret; Microsoft does not. */
   hasSecret: boolean
+  /** Zoho only: the data centre where the app was made, e.g. "zoho.eu". */
+  region?: string
 }
 
 export type AccountsState = {
@@ -128,7 +133,7 @@ export type AccountsState = {
   apps: LoginApp[]
 }
 
-export type AppInput = { id?: string; provider: Exclude<Provider, 'applemail'>; label: string; clientId: string; clientSecret?: string }
+export type AppInput = { id?: string; provider: Exclude<Provider, 'applemail'>; label: string; clientId: string; clientSecret?: string; region?: string }
 
 export type Person = { name: string; email: string }
 

@@ -3,7 +3,7 @@
 // unhandled rejection stops it: every promise started here ends in a catch.
 import { randomBytes } from 'node:crypto'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refreshTokens } from './oauth'
+import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refreshTokens, ZOHO_PORT, zohoRegion, zohoRegionFrom } from './oauth'
 import type { Flow, Listener, OAuthApp, OAuthProvider, Tokens } from './oauth'
 import { formatPerson, replyRecipients, replySubject, splitRecipients } from './mime'
 import { MAX_IMAGE_BYTES, fetchImage, sniff, toDataUrl } from './images'
@@ -13,7 +13,7 @@ import { remember, score, suggest } from './people'
 import type { Index } from './people'
 import { appleMail, listMailAccounts, mailRunning, osascriptRunner } from './applemail'
 import type { Runner } from './applemail'
-import { call, cidOf, gmail, outlook } from './providers'
+import { call, cidOf, gmail, outlook, zoho, zohoMailHost } from './providers'
 import type { MailApi } from './providers'
 import type {
   Account,
@@ -80,7 +80,7 @@ const OLDER_KEPT_MS = 10 * 60_000
 
 type Fail = Error & { code?: string; status?: number }
 /** A login app as kept: the secret is not here, it is in the keychain. */
-type StoredApp = { id: string; provider: OAuthProvider; label: string; clientId: string }
+type StoredApp = { id: string; provider: OAuthProvider; label: string; clientId: string; region?: string }
 
 function isInbox(value: unknown): value is InboxData {
   const d = value as InboxData | null
@@ -206,7 +206,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (app.provider === 'outlook') return { app, oauth: { clientId: app.clientId } }
     const secret = await getSecret(appSecretKey(app.id))
     if (!secret) throw fail('invalid_params', `The login app "${app.label}" has no client secret. Edit it in Mailboxes.`)
-    return { app, oauth: { clientId: app.clientId, clientSecret: secret } }
+    return { app, oauth: { clientId: app.clientId, clientSecret: secret, ...(app.region ? { region: app.region } : {}) } }
   }
 
   /** A mailbox's login app: its tokens renew only through the app they were issued to. */
@@ -311,7 +311,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const oauth = await appOf(account)
         let fresh: Tokens
         try {
-          fresh = await refreshTokens(provider, oauth, saved)
+          // Zoho renews where the account lives, which may not be where the app was made.
+          fresh = await refreshTokens(provider, oauth, saved, account.region)
         } catch (e) {
           if ((e as Fail).code === 'not_permitted') throw fail('not_permitted', `${account.email}: access ended. Remove it and add it again.`)
           throw e
@@ -346,6 +347,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const me = { name: account.name, email: account.email }
     if (account.provider === 'applemail') return appleMail(account.id, account.mailAccount ?? account.name, me, runner)
+    if (account.provider === 'zoho') {
+      if (!account.zohoAccountId || !zohoRegion(account.region)) throw fail('not_permitted', `${account.email}: remove it and add it again.`)
+      return zoho(account.id, account.zohoAccountId, account.region as string, me, http)
+    }
     return account.provider === 'gmail' ? gmail(account.id, me, http) : outlook(account.id, http)
   }
 
@@ -379,7 +384,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function connectWith(p: Pending, redirect: string): Promise<AccountsState> {
     const code = codeFrom(p.flow, redirect)
-    const tokens = await exchange(p.flow, p.app, code)
+    // Zoho: the account's own data centre, which the redirect names when it is not the app's.
+    const region = p.flow.provider === 'zoho' ? zohoRegionFrom(redirect, p.app.region ?? '') : undefined
+    const tokens = await exchange(p.flow, p.app, code, region)
     if (!tokens.refresh)
       throw fail('action_failed', 'The sign-in gave no refresh token. Remove the app access in your account settings, then add the mailbox again.')
     let who = idClaims(tokens.idToken)
@@ -390,6 +397,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         'https://graph.microsoft.com/v1.0/me?$select=mail,userPrincipalName,displayName'
       )
       who = { email: me.mail ?? me.userPrincipalName ?? '', name: me.displayName ?? '' }
+    }
+    let zohoAccountId: string | undefined
+    if (p.flow.provider === 'zoho' && region) {
+      // Zoho Mail's own account: its id is in every mail address of the API.
+      const list = await call<{ data?: { accountId?: string | number; primaryEmailAddress?: string; displayName?: string; isDefaultAccount?: boolean; type?: string }[] }>(
+        tokens.access,
+        'GET',
+        `${zohoMailHost(region)}/api/accounts`
+      )
+      const all = (list?.data ?? []).filter((a) => a.accountId && a.primaryEmailAddress)
+      const main = all.find((a) => a.isDefaultAccount) ?? all.find((a) => a.type === 'ZOHO_ACCOUNT') ?? all[0]
+      if (main) {
+        zohoAccountId = String(main.accountId)
+        who = { email: String(main.primaryEmailAddress), name: main.displayName ?? '' }
+      }
     }
     if (!who?.email) throw fail('action_failed', 'The sign-in did not say which mailbox it is.')
     const id = `${p.flow.provider}:${who.email.toLowerCase()}`
@@ -402,7 +424,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const app = (await apps()).find((a) => a.id === p.appId)
       if (!app || app.clientId !== p.app.clientId) throw fail('conflict', 'The login app changed during sign-in. Start again.')
       const kept = await putSecret(tokenKey(id), refreshToken)
-      const account: Account = { id, provider: p.flow.provider, appId: p.appId, email, name, storedIn: kept }
+      const account: Account = { id, provider: p.flow.provider, appId: p.appId, email, name, storedIn: kept, ...(zohoAccountId ? { region, zohoAccountId } : {}) }
       const list = (await accounts()).filter((a) => a.id !== id)
       await orca.storage.set(ACCOUNTS_KEY, [...list, account] as unknown as never)
       return kept
@@ -419,7 +441,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** A new app id, never one already used (two apps saved in the same millisecond included). */
   function newAppId(provider: Provider, list: StoredApp[]): string {
-    const prefix = provider === 'gmail' ? 'google' : 'microsoft'
+    const prefix = provider === 'gmail' ? 'google' : provider === 'zoho' ? 'zoho' : 'microsoft'
     let id = ''
     do id = `${prefix}-${Date.now().toString(36)}${randomBytes(3).toString('hex')}`
     while (list.some((a) => a.id === id))
@@ -433,25 +455,27 @@ export default function activate(orca: OrcaWorkerApi): void {
       const clientId = (input.clientId ?? '').trim()
       const secret = (input.clientSecret ?? '').trim()
       if (!label) throw fail('invalid_params', 'Give the login app a name, e.g. "Personal" or "Acme Workspace".')
-      if (input.provider !== 'gmail' && input.provider !== 'outlook') throw fail('invalid_params', 'Pick Google or Microsoft.')
+      if (input.provider !== 'gmail' && input.provider !== 'outlook' && input.provider !== 'zoho') throw fail('invalid_params', 'Pick Google, Microsoft or Zoho.')
+      const region = input.provider === 'zoho' ? zohoRegion(input.region) : null
+      if (input.provider === 'zoho' && !region) throw fail('invalid_params', 'Pick the region where the Zoho app was made.')
       const before = input.id ? list.find((a) => a.id === input.id) : undefined
       if (input.id && !before) throw fail('conflict', 'This login app is gone.')
-      if (before && before.provider !== input.provider) throw fail('invalid_params', 'A login app cannot change from Google to Microsoft. Add a new one.')
+      if (before && before.provider !== input.provider) throw fail('invalid_params', 'A login app cannot change its kind. Add a new one.')
       if (!before && !clientId) throw fail('invalid_params', 'Paste the client ID.')
-      if (!before && input.provider === 'gmail' && !secret) throw fail('invalid_params', 'A Google login app needs its client secret too.')
+      if (!before && input.provider !== 'outlook' && !secret) throw fail('invalid_params', `A ${input.provider === 'zoho' ? 'Zoho' : 'Google'} login app needs its client secret too.`)
       const newId = before && clientId && clientId !== before.clientId
       if (newId) {
         // Tokens belong to the client ID that issued them: a new one would break every mailbox.
         const users = (await accounts()).filter((a) => a.appId === before.id)
         if (users.length) throw fail('invalid_params', `Remove its mailboxes first to change the client ID: ${users.map((u) => u.email).join(', ')}.`)
-        if (before.provider === 'gmail' && !secret) throw fail('invalid_params', 'A new client ID needs its own client secret too.')
+        if (before.provider !== 'outlook' && !secret) throw fail('invalid_params', 'A new client ID needs its own client secret too.')
       }
       const next: StoredApp = before
-        ? { ...before, label, clientId: clientId || before.clientId }
-        : { id: newAppId(input.provider, list), provider: input.provider, label, clientId }
+        ? { ...before, label, clientId: clientId || before.clientId, ...(region ? { region } : {}) }
+        : { id: newAppId(input.provider, list), provider: input.provider, label, clientId, ...(region ? { region } : {}) }
       const same = list.find((a) => a.id !== next.id && a.provider === next.provider && a.clientId === next.clientId)
       if (same) throw fail('invalid_params', `This client ID is already in the login app "${same.label}".`)
-      if (next.provider === 'gmail' && secret) await putSecret(appSecretKey(next.id), secret)
+      if (next.provider !== 'outlook' && secret) await putSecret(appSecretKey(next.id), secret)
       // An edit keeps the app in its place.
       await orca.storage.set(APPS_KEY, (before ? list.map((a) => (a.id === next.id ? next : a)) : [...list, next]) as unknown as never)
       orca.panels.post('accounts.changed', { at: Date.now() })
@@ -515,10 +539,19 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       },
       log,
-      (params) => state !== '' && params.get('state') === state
+      (params) => state !== '' && params.get('state') === state,
+      // Zoho matches the redirect address exactly, port included.
+      app.provider === 'zoho' ? ZOHO_PORT : 0
     )
     // No local server: any free-looking port; the browser will not reach it and the panel pastes.
-    const flow = makeFlow(app.provider, oauth, listener?.port ?? 53682)
+    let flow: Flow
+    try {
+      flow = makeFlow(app.provider, oauth, listener?.port ?? 53682)
+    } catch (e) {
+      // Zoho's port is fixed: never keep it after a start that failed.
+      listener?.close()
+      throw e
+    }
     flowId = flow.id
     state = flow.state
     flows.set(flow.id, { flow, app: oauth, appId: app.id, listener, finishing: null })

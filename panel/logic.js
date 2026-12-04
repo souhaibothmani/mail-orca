@@ -70,7 +70,7 @@ export function colorOf(accountId) {
 
 /** "Gmail" / "Outlook" and the address, for the switcher. */
 export function providerName(provider) {
-  return provider === 'gmail' ? 'Gmail' : provider === 'applemail' ? 'Apple Mail' : 'Outlook'
+  return provider === 'gmail' ? 'Gmail' : provider === 'applemail' ? 'Apple Mail' : provider === 'zoho' ? 'Zoho Mail' : 'Outlook'
 }
 
 /** Who a row shows: the sender's name, else the address before the @. */
