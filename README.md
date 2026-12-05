@@ -73,7 +73,8 @@ magnifier.
 
 Each mailbox has a bell, in the switcher on top and in **Mailboxes**: off at first, so only the
 mailboxes you choose ever notify. With the bell on, a new unread mail (not one from an older page)
-shows a notification: the sender, the subject, the first words. More than 3 at once become one
+shows a notification in three lines: Mail, then the sender · the subject (· the mailbox, when more
+than one mailbox has its bell on), then the first words. More than 3 at once become one
 "N new mails". News is what came since the last reload; a copy older than 15 minutes (Orca was
 closed, the Mac slept) only sets the starting point, so nothing old is replayed.
 
@@ -84,7 +85,8 @@ panel open. Orca opens no panel from the status bar: the notification is the way
 On a Mac with **alerter** (`brew install vjeantet/tap/alerter`, once; macOS then asks to allow
 notifications from alerter), the notification is a native one with the Mail icon, and a click
 brings Orca to the front with that mail open (several new mails: that mailbox's inbox). Without
-alerter, Orca shows its own notification (text only), and the panel opens the mail if you come
+alerter, Orca shows its own notification ("Mail" as the title, sender · subject over the first
+words), and the panel opens the mail if you come
 back to it within a minute. Nothing in Orca is changed; updates work as before.
 
 **Links** ask where to open: **Open in Orca** (Orca's own browser, through Orca's `orca` command line: on a Mac Orca installs it in /usr/local/bin from its Settings; on Linux the desktop app's own copy is used) or **Open in your browser**; tick **Always** to stop asking, Alt (Option) + click to choose again. Without the `orca` command, links open in your browser with a short note.
