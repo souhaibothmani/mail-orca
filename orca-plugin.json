@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mail-orca",
   "name": "Mail",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "Gmail, Outlook, Zoho Mail and Apple Mail in the Orca sidebar: all inboxes in one list or one at a time; read, archive, reply, draft.",
   "engines": {
     "orca": ">=1.4.274"

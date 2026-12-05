@@ -556,7 +556,8 @@ function keepBody(mail, el) {
   while (bodies.size > BODIES_KEPT) bodies.delete(bodies.keys().next().value)
 }
 /** A body still shown or kept: its images are still wanted. */
-const alive = (el) => S.bodyEl === el || [...bodies.values()].some((b) => b.el === el)
+const alive = (el) =>
+  S.bodyEl === el || [...bodies.values()].some((b) => b.el === el) || [...(S.thread?.parts.values() ?? [])].some((p) => p.el === el)
 
 /** A change the worker announced (or this panel made): rows and counts follow at once. */
 function applyChange({ accountId, id, archived, unread }) {
@@ -615,14 +616,14 @@ async function bodyPieces(ref, body) {
 }
 
 /** mail.open, with a big body joined from its pieces (asked once more if the worker let it go). */
-async function openRequest(ref) {
+async function openRequest(ref, still = () => S.mail?.id === ref.id) {
   for (let n = 0; ; n++) {
     const a = await request('mail.open', ref)
     if (!a.body) return a
     const joined = await bodyPieces(ref, a.body)
     if (joined !== null) return { mail: { ...a.mail, [a.body.field]: joined } }
     // Left meanwhile: nothing to say on the screen now shown.
-    if (S.mail?.id !== ref.id) return undefined
+    if (!still()) return undefined
     if (n) throw new Error('This mail did not arrive whole. Try again.')
   }
 }
@@ -631,6 +632,8 @@ async function openMail(row, fromSent = false) {
   // Opened lately: shown at once from its kept body; the worker is still asked (it marks it read).
   const had = bodies.get(mailKey(row))
   S.mail = had ? { ...had.mail, unread: false } : { ...row, to: [], cc: [], replyTo: [], html: null, text: null, files: [] }
+  // Its conversation is read again (a reply may have come since it was last open).
+  S.thread = null
   // A mail of the Sent folder: nothing to archive or mark, and Back says "Sent".
   S.mailFromSent = fromSent
   S.bodyEl = had ? had.el : null
@@ -654,6 +657,110 @@ async function openMail(row, fromSent = false) {
     return
   }
   render()
+}
+
+// ---------- the conversation of the open mail ----------
+
+/**
+ * S.thread: the conversation of the mail shown, as in Gmail. `rows` oldest first (the open mail
+ * among them); `parts` the other messages opened in it, by id: { mail, el, loading }; `all` when
+ * the folded middle ("N more") was opened.
+ */
+function loadThread(m) {
+  const k = mailKey(m)
+  if (S.thread?.key === k) return
+  S.thread = { key: k, rows: [], loading: true, parts: new Map(), all: false }
+  void request('mail.thread', { accountId: m.accountId, id: m.id })
+    .then((a) => {
+      if (S.thread?.key !== k) return
+      S.thread = { ...S.thread, rows: a.mails ?? [], loading: false }
+      render()
+    })
+    // Not read (slow server, a mailbox that cannot): the mail alone, as before.
+    .catch(() => {
+      if (S.thread?.key === k) S.thread = { ...S.thread, loading: false }
+    })
+}
+
+/** Opens or closes another message of the conversation in place; its body is read once. */
+async function togglePart(r) {
+  const t = S.thread
+  if (!t) return
+  const had = t.parts.get(r.id)
+  if (had) {
+    had.open = !had.open
+    render()
+    return
+  }
+  const kept = bodies.get(mailKey(r))
+  const part = kept ? { mail: kept.mail, el: kept.el, loading: false, open: true } : { mail: r, el: null, loading: true, open: true }
+  t.parts.set(r.id, part)
+  render()
+  if (r.unread) {
+    applyChange({ accountId: r.accountId, id: r.id, unread: false })
+    t.rows = t.rows.map((x) => (x.id === r.id ? { ...x, unread: false } : x))
+  }
+  // Opening it marks it read, as Gmail does.
+  const a = await run(() => openRequest({ accountId: r.accountId, id: r.id, unread: !!r.unread }, () => S.thread === t && t.parts.has(r.id)))
+  if (S.thread !== t) return
+  part.loading = false
+  if (a) {
+    part.mail = a.mail
+    if (!part.el) part.el = buildBody(a.mail)
+    keepBody(a.mail, part.el)
+  } else if (!kept) t.parts.delete(r.id)
+  render()
+}
+
+/** One other message of the conversation: a line (sender, date, first words), or opened in full. */
+function threadPart(r) {
+  const part = S.thread?.parts.get(r.id)
+  const open = part?.open
+  const head = h(
+    'button',
+    { class: `t-head${r.unread ? ' unread' : ''}`, key: `t-${r.id}`, 'aria-expanded': String(!!open), onclick: () => togglePart(r) },
+    h('span', { class: 'from' }, senderName(r.from)),
+    r.attachments ? h('span', { class: 'clip', title: 'Has attachments' }, icon('clip')) : null,
+    h('span', { class: 'date' }, dateLabel(r.date)),
+    open ? null : h('span', { class: 'snip' }, r.snippet || (r.to?.length ? `To: ${r.to.map(senderName).join(', ')}` : ''))
+  )
+  if (!open) return h('div', { class: 't-msg' }, head)
+  const m = part.mail
+  return h(
+    'div',
+    { class: 't-msg open' },
+    head,
+    h('div', { class: 't-meta' }, m.to?.length ? `To: ${m.to.map(senderName).join(', ')}` : '', m.cc?.length ? ` · Cc: ${m.cc.map(senderName).join(', ')}` : ''),
+    part.loading && !part.el ? h('div', { class: 'skeleton' }) : part.el,
+    m.files?.length ? h('div', { class: 'tiles' }, m.files.map((f, i) => attachment(m, f, i))) : null
+  )
+}
+
+/**
+ * The conversation around the open mail, oldest first: the first message, then (folded) "N more",
+ * then the last two; the open mail and any message opened always show. `current` is the open
+ * mail's own block (its header, actions, body and files).
+ */
+function threadList(current) {
+  const t = S.thread
+  const rows = t.rows
+  const at = rows.findIndex((r) => r.id === S.mail.id)
+  const shown = (r, i) => t.all || rows.length <= 4 || i === 0 || i >= rows.length - 2 || i === at || t.parts.get(r.id)?.open
+  const out = []
+  let hidden = 0
+  const flush = () => {
+    if (!hidden) return
+    const n = hidden
+    out.push(h('button', { class: 't-more', key: `t-more-${out.length}`, onclick: () => ((t.all = true), render()) }, h('span', { class: 'n' }, String(n)), `${n} more message${n > 1 ? 's' : ''}`))
+    hidden = 0
+  }
+  rows.forEach((r, i) => {
+    if (!shown(r, i)) return hidden++
+    flush()
+    out.push(i === at ? h('div', { class: 't-msg current' }, current) : threadPart(r))
+  })
+  flush()
+  return h('div', { class: 'thread' }, out)
 }
 
 // ---------- Sent ----------
@@ -1571,8 +1678,8 @@ function mailScreen() {
       })
     ),
     banners(),
-    h('h1', { class: 'subject' }, m.subject || '(no subject)'),
-    h(
+    h('div', { class: 'subject-row' }, h('h1', { class: 'subject' }, m.subject || '(no subject)'), conversationCount()),
+    withThread([h(
       'div',
       { class: 'meta' },
       h(
@@ -1602,7 +1709,23 @@ function mailScreen() {
           )
         )
       : null
+    ])
   ])
+}
+
+/** "· 5" after the subject when the mail is part of a longer conversation. */
+function conversationCount() {
+  const n = S.thread?.key === mailKey(S.mail) ? S.thread.rows.length : 0
+  return n > 1 ? h('span', { class: 't-count', title: `${n} messages in this conversation` }, String(n)) : null
+}
+
+/** The open mail alone, or inside its conversation when it has one. */
+function withThread(current) {
+  const m = S.mail
+  if (S.thread?.key !== mailKey(m)) queueMicrotask(() => S.mail && S.screen === 'mail' && (loadThread(S.mail), undefined))
+  const t = S.thread
+  if (!t || t.key !== mailKey(m) || t.rows.length < 2 || !t.rows.some((r) => r.id === m.id)) return current
+  return threadList(current)
 }
 
 // ---------- To and Cc suggestions ----------
@@ -2407,10 +2530,10 @@ function attachment(m, f, i) {
         'button',
         {
           class: 'tile-open',
-          key: `file-${i}`,
+          key: `file-${m.id}-${i}`,
           title: f.name,
           'aria-label': `Open ${f.name}`,
-          onclick: () => ((S.lightbox = { url: e.url, name: f.name, opener: `file-${i}` }), render())
+          onclick: () => ((S.lightbox = { url: e.url, name: f.name, opener: `file-${m.id}-${i}` }), render())
         },
         h('img', { src: e.url, alt: '' })
       ),
@@ -2422,7 +2545,7 @@ function attachment(m, f, i) {
     'button',
     {
       class: `file-card${e?.state === 'error' ? ' failed' : ''}`,
-      key: `file-${i}`,
+      key: `file-${m.id}-${i}`,
       'data-auto': auto ? fileKey(m, i) : null,
       title: f.size > FILE_MAX ? `${f.name}: too big to open here (over 15 MB)` : `Save ${f.name}`,
       disabled: f.size > FILE_MAX || e?.state === 'loading',

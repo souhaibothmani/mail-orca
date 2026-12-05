@@ -1446,3 +1446,139 @@ h2.sec .num,
 .mail .acts.busy {
   display: flex;
 }
+
+/* ---------- a conversation, as in Gmail ---------- */
+
+.t-count {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  vertical-align: middle;
+}
+
+.thread {
+  display: flex;
+  flex-direction: column;
+}
+
+.t-msg {
+  border-bottom: 1px solid var(--line);
+}
+
+.t-msg.current {
+  padding: 4px 0 12px;
+}
+
+.t-head {
+  display: grid;
+  grid-template-columns: minmax(0, auto) auto 1fr;
+  grid-template-areas: 'from clip date' 'snip snip snip';
+  align-items: baseline;
+  gap: 2px 8px;
+  width: 100%;
+  padding: 10px 2px;
+  background: none;
+  border: 0;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.t-head:hover {
+  background: var(--hover);
+}
+
+.t-head .from {
+  grid-area: from;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t-head.unread .from {
+  font-weight: 700;
+}
+
+.t-head .clip {
+  grid-area: clip;
+  color: var(--muted);
+}
+
+.t-head .clip svg {
+  width: 13px;
+  height: 13px;
+}
+
+.t-head .date {
+  grid-area: date;
+  justify-self: end;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.t-head .snip {
+  grid-area: snip;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.t-msg.open {
+  padding-bottom: 10px;
+}
+
+.t-meta {
+  margin: -4px 2px 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.t-more {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 2px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.t-more .n {
+  display: inline-grid;
+  place-items: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--fg);
+}
+
+.t-more:hover {
+  background: var(--hover);
+}
+
+.subject-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.subject-row .t-count {
+  flex: none;
+  margin-left: 0;
+}

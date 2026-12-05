@@ -57,14 +57,28 @@ const handlers = {}
 window.__sent = []
 /** keep-check: a worker event, as Orca posts it to the panel. */
 window.__emit = (e, payload) => (handlers[e] || []).forEach((fn) => fn(payload))
+const THREAD = [
+  m(G, 't1', 'Sam Rivers', 'sam.rivers@example.com', 'Q1 plan: numbers for Thursday', 'Nora, can you send the draft numbers?', 60 * 24 * 4),
+  m(G, 't2', 'Nora Vale', 'nora@acme.test', 'Re: Q1 plan: numbers for Thursday', 'Sure, by Wednesday.', 60 * 24 * 3),
+  m(G, 't3', 'Sam Rivers', 'sam.rivers@example.com', 'Re: Q1 plan: numbers for Thursday', 'Great, thanks.', 60 * 24 * 3 - 30),
+  m(G, 't4', 'Ivo Brandt', 'ivo@acme.test', 'Re: Q1 plan: numbers for Thursday', 'Adding the cost lines too.', 60 * 24 * 2, false, true),
+  m(G, 't5', 'Nora Vale', 'nora@acme.test', 'Re: Q1 plan: numbers for Thursday', 'Almost there.', 60 * 24, true)
+]
 const answers = {
   'accounts.list': () => state,
   'inbox.load': (r) => (r && r.since === data.loadedAt ? { boxes: [], loadedAt: data.loadedAt, unchanged: true } : data),
   'inbox.more': () => data,
   'mail.prefetch': () => ({ ok: true }),
   'mail.bodyPiece': () => ({ piece: null }),
-  'mail.open': (r) => {
+  // The conversation of g1 (Q1 plan): five earlier messages, then g1; any other mail is alone.
+  'mail.thread': (r) => {
     const row = [...data.boxes, ...answers['sent.load']().boxes].flatMap((b) => b.mails).find((x) => x.id === r.id)
+    if (r.id !== 'g1' && !THREAD.some((t) => t.id === r.id)) return { mails: row ? [row] : [] }
+    const g1 = data.boxes.flatMap((b) => b.mails).find((x) => x.id === 'g1')
+    return { mails: [...THREAD, g1] }
+  },
+  'mail.open': (r) => {
+    const row = [...data.boxes, ...answers['sent.load']().boxes, { mails: THREAD }].flatMap((b) => b.mails).find((x) => x.id === r.id)
     // keep-check: a mail the server does not answer for now (not gone).
     if (r.id === 'slow') throw Object.assign(new Error('The mail server did not answer. Try again.'), { code: 'unavailable' })
     // As the worker: a mail deleted meanwhile is a conflict.

@@ -15,9 +15,17 @@ Gmail, Outlook and Zoho Mail in Orca's right sidebar. Every inbox in one list, o
    tells the sender that the mail was opened, as in most mail apps. **Attachments**: pictures show
    as small squares (a click opens them big, the corner button saves them); any other file is a
    card that saves it with Orca's save dialog. Files up to 15 MB; a long download may ask for a
-   second click on Save. **Copy mail** (a row's copy button, or the open mail's): subject, From,
-   To, Cc, date, file names and the body as plain text; on macOS the attached files too (up to 20
-   files and 25 MB, the rest by name only), pasted as files in Finder, Mail or a chat.
+   second click on Save. **Copy mail** (a row's copy button, or the open mail's): the whole
+   conversation, oldest first, each message with From, To, Cc, date, file names and its own words
+   as plain text (the quoted history under a reply is left out, as it is already there message by
+   message); a mail alone is copied as itself. Messages that could not be read within 30 s are
+   named as left out. On macOS the attached files of the copied mail too (up to 20 files and 25 MB, the rest by
+   name only), pasted as files in Finder, Mail or a chat.
+   **Conversation**: a mail that is part of a longer conversation shows it as Gmail does, oldest
+   first: the first message, "N more messages" (a click shows them), the last ones, and the
+   opened mail in full. A click on a message opens it in place (and marks it read); a second
+   click closes it. Gmail and Outlook give the conversation; Zoho its thread; Apple Mail has no
+   conversation id, so its Inbox and Sent mails with the same subject (without Re:/Fwd:) make it.
 3. **Compose**: From (for a new mail), To, Cc, Subject, the text. From the 4th letter in To or Cc,
    a list suggests people: at once from everyone seen in your inboxes, on mails you opened, and
    people you wrote to; a moment later also from the mailbox's own search (Gmail search, Outlook

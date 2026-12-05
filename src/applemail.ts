@@ -4,6 +4,7 @@
 import { INLINE_IMAGE_BYTES } from './images'
 import { decodeHeader, htmlToText, parseAddresses, parseMessage, quote } from './mime'
 import { fail } from './oauth'
+import { THREAD_MAX, threadOrder } from './providers'
 import type { MailApi } from './providers'
 import type { MailFull, MailSummary, Person } from './protocol'
 
@@ -122,6 +123,38 @@ export const SCRIPTS = {
     return { id: String(id), at: at, read: m.readStatus(), subject: m.subject() || '', sender: m.sender() || '', snippet: null }
   })
   return JSON.stringify(rows)`),
+
+  /**
+   * A conversation: Inbox and Sent mails whose subject holds the base subject (Mail has no thread
+   * id to ask for); the worker keeps the ones whose subject, without Re:/Fwd:, is the same.
+   */
+  thread: wrap(`
+  const acc = account(input.account)
+  const out = []
+  const boxes = [[inbox(acc), '']]
+  try { boxes.push([sentBox(acc), 's:']) } catch (e) {}
+  for (const [b, prefix] of boxes) {
+    // A box Mail cannot search (a Sent folder still syncing) leaves the other one.
+    let ids = []
+    let dates = []
+    let found = null
+    try {
+      found = b.messages.whose({ subject: { _contains: input.subject } })
+      ids = found.id()
+      dates = found.dateReceived()
+    } catch (e) { continue }
+    const top = ids.map((id, i) => [id, dates[i] ? dates[i].getTime() : 0]).sort((x, y) => y[1] - x[1]).slice(0, input.limit)
+    for (const [id, at] of top) {
+      const m = b.messages.byId(id)
+      let to = []
+      try {
+        const names = m.toRecipients.name()
+        to = m.toRecipients.address().map((a, i) => ({ name: String(names[i] || ''), email: String(a || '') }))
+      } catch (e) {}
+      out.push({ id: prefix + String(id), at: at, read: m.readStatus(), subject: m.subject() || '', sender: m.sender() || '', snippet: null, to: to })
+    }
+  }
+  return JSON.stringify(out)`),
 
   /** One message: its raw source, parsed in the worker. */
   get: wrap(`
@@ -248,6 +281,20 @@ export async function listMailAccounts(runner: Runner): Promise<MailAccountInfo[
 /** The search running for each Apple Mail mailbox, and the newest one asked. */
 const searches = new Map<string, { running: Promise<unknown> | null; latest: number }>()
 
+/** A subject without its Re:/Fwd:/R:/I:/AW:/WG: marks, as written (for Mail's own search). */
+export function subjectCore(subject: string): string {
+  let s = (subject ?? '').trim()
+  for (let i = 0; i < 10; i++) {
+    const next = s.replace(/^\s*(re|fw|fwd|r|i|aw|wg|sv|vs|rif|tr)\s*(\[\d+\])?\s*:\s*/i, '')
+    if (next === s) break
+    s = next
+  }
+  return s.trim()
+}
+
+/** The same in one spacing and lower case: equal for a whole conversation. */
+export const baseSubject = (subject: string) => subjectCore(subject).replace(/\s+/g, ' ').toLowerCase()
+
 /** subject, sender and snippet are null for a row the worker already knows (list only). */
 type Row = { id: string; at: number; read: boolean; subject: string | null; sender: string | null; snippet: string | null; to?: Person[] | null }
 
@@ -291,6 +338,29 @@ export function appleMail(accountId: string, account: string, me: Person, runner
       })
       lastUnread = page.unread
       return { mails, next: page.next }
+    },
+    async thread(mail) {
+      const base = baseSubject(mail.subject)
+      // Too short to tell conversations apart ("Hi", no subject): the mail alone.
+      if (base.length < 4) return [mail]
+      const rows = await call<Row[]>(SCRIPTS.thread, { subject: subjectCore(mail.subject), limit: THREAD_MAX }, SEARCH_MS)
+      const same = rows
+        .filter((r) => baseSubject(decodeHeader(r.subject ?? '')) === base)
+        .map(
+          (r): MailSummary => ({
+            accountId,
+            id: r.id,
+            threadId: mail.threadId,
+            from: parseAddresses(r.sender ?? '')[0] ?? { name: '', email: '' },
+            subject: decodeHeader(r.subject ?? ''),
+            snippet: '',
+            date: r.at,
+            unread: !r.read,
+            attachments: false,
+            to: (r.to ?? []).filter((p) => p.email)
+          })
+        )
+      return threadOrder(same.some((m) => m.id === mail.id) ? same : [...same, mail])
     },
     async listSent(cursor) {
       // Within the time the worker waits for it, so the one-at-a-time queue to Mail is not held longer.
