@@ -2,6 +2,7 @@
 // (`orca.plugin.request` / `orca.plugin.on`), which is the part that calls Gmail and Outlook.
 // Screens: Inbox (all mailboxes, or one) -> Mail -> Compose; Mailboxes for setup and sign-in.
 import { flushKept, keep, kept, keptLoaded, loadKept, onKeptLate } from './keep.js'
+import { installAccents } from './accent.js'
 import { openLink } from './links.js'
 import { mailBody } from './mailbody.js'
 import { APPLE_STEPS, APPLE_STEPS_ANY, KINDS, ZOHO_REGIONS, claudePrompt, steps, zohoConsole } from './setup.js'
@@ -2843,3 +2844,6 @@ async function start() {
   takePending()
 }
 void start()
+
+// Hold a vowel for its Italian accent (à è ì ò ù, then é), in every text box.
+installAccents()

@@ -46,6 +46,21 @@ Gmail, Outlook and Zoho Mail in Orca's right sidebar. Every inbox in one list, o
 Mail); in Outlook it moves to the Archive folder; in Zoho Mail it gets Zoho's own Archive mark (it
 leaves the Inbox list and stays findable). The plugin never deletes mail.
 
+## Accents by holding a vowel
+
+In every text box of the panel, hold a, e, i, o or u for a moment: the letter becomes à, è, ì, ò
+or ù (Italian accents), and no "eeee" comes out. Hold e longer and è becomes é (perché). Capitals
+work the same (È). A short press types the plain letter; Cmd+Z (Ctrl+Z on Linux) undoes one accent at a time.
+
+On a Mac, holding a key opens macOS's own accent menu by default instead of repeating it. For the
+plugin's direct accents, turn that off once and restart Orca:
+
+```sh
+defaults write -g ApplePressAndHoldEnabled -bool false
+```
+
+(`-bool true` brings the menu back.)
+
 ## Sent
 
 The paper plane on top shows the **Sent** folder of the mailboxes shown (All inboxes, or the one
