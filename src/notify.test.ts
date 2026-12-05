@@ -8,26 +8,29 @@ test('text: one line, no control characters, cut with an ellipsis', () => {
   assert.equal(N.clip('', 5), '')
 })
 
-test('alerter: title, subtitle, text, icon and group; a click is told apart from a close', () => {
+test('alerter: the app, who and where, the text, icon and group; a click is told apart from a close', () => {
   const args = N.alerterArgs(
     { title: 'Ruben Van Dam', subtitle: '#knowledge-foundation', body: 'Can you\nlook at this?', target: { chat: 'C1' }, group: 'C1' },
     '/plugins/slack/assets/notify.png',
-    'slack-orca'
+    'slack-orca',
+    'Slack'
   )
   assert.deepEqual(args, [
-    '--title=Ruben Van Dam',
+    '--title=Slack',
     '--message=Can you look at this?',
     '--timeout=900',
     '--json',
-    '--subtitle=#knowledge-foundation',
+    '--subtitle=Ruben Van Dam · #knowledge-foundation',
     '--app-icon=/plugins/slack/assets/notify.png',
     '--group=slack-orca:C1'
   ])
   // An empty title falls back to the plugin, an empty text to a space (alerter needs one).
-  const bare = N.alerterArgs({ title: '', body: '', target: {} }, null, 'mail-orca')
+  const bare = N.alerterArgs({ title: '', body: '', target: {} }, null, 'mail-orca', '')
   assert.deepEqual(bare.slice(0, 2), ['--title=mail-orca', '--message= '])
   // A text that starts with "-" stays a value, never an option.
-  assert.equal(N.alerterArgs({ title: '-50% off', body: '--json', target: {} }, null, 'x')[0], '--title=-50% off')
+  assert.equal(N.alerterArgs({ title: 'x', body: '--json', target: {} }, null, 'x', '-50% off')[0], '--title=-50% off')
+  // The app's name is not repeated on the second line.
+  assert.equal(N.noteLines({ title: 'Mail', subtitle: 'sam@acme.test', body: 'x', target: {} }, 'Mail').who, 'sam@acme.test')
   assert.equal(N.wasClicked('{"activationType":"contentsClicked","activationAt":"x"}'), true)
   assert.equal(N.wasClicked('{"activationType":"closed"}'), false)
   assert.equal(N.wasClicked('{"activationType":"timeout"}'), false)
@@ -45,10 +48,10 @@ test("without alerter: Orca's notification, and the target waits once for a pane
     },
     'mail-orca',
     null,
-    { alerter: null }
+    { alerter: null, app: 'Mail' }
   )
   await notifier.show({ title: 'Nora Vale', subtitle: 'Q1 plan', body: 'Hi Sam,\nthe numbers', target: { accountId: 'gmail:a', id: 'm1' } })
-  assert.deepEqual(shown, [{ title: 'Nora Vale · Q1 plan', body: 'Hi Sam, the numbers' }])
+  assert.deepEqual(shown, [{ title: 'Mail', body: 'Nora Vale · Q1 plan\nHi Sam, the numbers' }])
   assert.deepEqual(notifier.takePending(), { accountId: 'gmail:a', id: 'm1' })
   assert.equal(notifier.takePending(), null, 'once')
   notifier.dispose()

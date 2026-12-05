@@ -181,7 +181,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca as unknown as Parameters<typeof createNotifier>[0],
     'mail-orca',
     new URL('../assets/notify.png', import.meta.url),
-    testNotify ?? {}
+    { app: 'Mail', ...testNotify }
   )
   stopNotifier = () => notifier.dispose()
 
@@ -828,6 +828,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     // A copy from long ago (Orca was closed, the Mac slept) is a baseline, not news to replay.
     if (!before || after.loadedAt - before.loadedAt > STALE_BASELINE_MS) return
     const on = await notifyMap()
+    const several = after.boxes.filter((b) => on[b.accountId]).length > 1
     for (const box of after.boxes) {
       if (!on[box.accountId] || box.error) continue
       // A failed reload keeps the old rows, so an old box with an error is still a good baseline.
@@ -856,8 +857,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       for (const m of fresh)
         await notifier.show({
           title: m.from.name || m.from.email || 'New mail',
-          subtitle: m.subject || '(no subject)',
-          body: m.snippet || where,
+          // Who, then where: the subject, and the mailbox when more than one has its bell on.
+          subtitle: [m.subject || '(no subject)', several ? where : ''].filter(Boolean).join(' · '),
+          body: m.snippet || (several ? '' : where),
           target: { accountId: box.accountId, id: m.id },
           group: `${box.accountId}:${m.id}`
         })

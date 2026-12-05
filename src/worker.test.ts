@@ -1076,7 +1076,7 @@ test('new mail notifies only for the mailboxes switched on, after a first baseli
   api.outlook.unshift({ id: 'o9', conversationId: 'oc9', from: { emailAddress: { name: 'Bo', address: 'bo@b.io' } }, subject: 'Quiet', bodyPreview: 'x', receivedDateTime: new Date(7000).toISOString(), isRead: false, hasAttachments: false })
   await worker.request('inbox.load', { fresh: true })
   await new Promise((r) => setTimeout(r, 10))
-  assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Ivy Chen · Call', body: 'are you free?' }])
+  assert.deepEqual(host.callsOf('notifications.show'), [{ title: 'Mail', body: 'Ivy Chen · Call\nare you free?' }])
   assert.deepEqual((await worker.request('notify.pending')).target, { accountId: 'gmail:me@gmail.com', id: 'g6' })
 
   // Read mail and mail already seen are not news; muting stops it.
