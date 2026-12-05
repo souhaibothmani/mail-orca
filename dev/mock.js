@@ -97,6 +97,15 @@ const answers = {
   }),
   'sent.more': (r) => ({ loadedAt: 2, only: r.accountId, boxes: [{ accountId: r.accountId, unread: null, next: null, error: null, mails: [] }] }),
   'clipboard.copy': (p) => { window.__copied = p.text; return { ok: true } },
+  // copy-check: each ask with Orca's options; sessionStorage 'mock.copy' = 'textOnly' or 'fail'.
+  'mail.copy': async (p, options) => {
+    ;(window.__copies ||= []).push({ ...p, timeoutMs: options?.timeoutMs })
+    await new Promise((r) => setTimeout(r, 300))
+    const mode = sessionStorage.getItem('mock.copy')
+    if (mode === 'fail') throw Object.assign(new Error('No clipboard here.'), { code: 'unavailable' })
+    if (mode === 'textOnly') return { files: 0, skipped: 0, textOnly: true }
+    return p.id === 'g1' ? { files: 2, skipped: 0, textOnly: false } : { files: 0, skipped: 0, textOnly: false }
+  },
   'app.remove': () => state,
   // The mailboxes' own search: here, one older mail that is not in the loaded rows.
   'mail.search': async (r) => {
@@ -125,12 +134,12 @@ const answers = {
 }
 window.orca = {
   plugin: {
-    request: async (name, input) => {
+    request: async (name, input, options) => {
       // As Orca: the input must be plain JSON, no field set to undefined.
       const json = (v) => v === null || ['string', 'number', 'boolean'].includes(typeof v) || (Array.isArray(v) ? v.every(json) : typeof v === 'object' && Object.values(v).every(json))
       if (input !== undefined && !json(input)) throw Object.assign(new Error('input: Invalid input'), { code: 'invalid_params' })
       await new Promise((r) => setTimeout(r, 20))
-      return answers[name](input)
+      return answers[name](input, options)
     },
     on: (e, fn) => { (handlers[e] ||= []).push(fn); return { dispose() {} } }
   },

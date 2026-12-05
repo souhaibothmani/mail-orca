@@ -53,6 +53,7 @@ const ICONS = {
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
   clip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
+  copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   bell: '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
   bellOff:
     '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/>'
@@ -957,6 +958,47 @@ function pickKind(kind) {
   render()
 }
 
+/**
+ * "Copy mail": the worker puts the whole mail on the clipboard (on macOS with its files). The
+ * button turns while it works; other buttons stay usable. Orca's longest wait: 120 s.
+ */
+const copying = new Set()
+async function copyMail(m) {
+  const k = mailKey(m)
+  if (copying.has(k)) return
+  copying.add(k)
+  render()
+  try {
+    const r = await orca.plugin.request('mail.copy', { accountId: m.accountId, id: m.id }, { timeoutMs: 120_000 })
+    const files = r.files === 1 ? '1 file' : `${r.files} files`
+    const skipped = r.skipped ? ` (${r.skipped} too big or slow: names only)` : ''
+    notify(r.textOnly ? (onMac ? 'Copied (text only: the files could not be copied)' : 'Copied (text only: files are copied on macOS)') : r.files ? `Copied with ${files}${skipped}` : `Copied${skipped}`)
+  } catch (e) {
+    S.error = `Copy failed: ${(e && e.message) || String(e)}`
+  } finally {
+    copying.delete(k)
+    // A row's buttons show only while the row has the focus: the button keeps it through the row.
+    const focused = document.activeElement?.dataset?.k
+    render()
+    if (focused?.startsWith('copy-') && !document.activeElement?.dataset?.k) {
+      const el = root.querySelector(`[data-k="${CSS.escape(focused)}"]`)
+      el?.closest('.mail')?.focus()
+      el?.focus()
+    }
+  }
+}
+
+/**
+ * The Copy button of a row or of the open mail (`where`: 'row' or 'bar'). While it copies it turns
+ * but stays the same focusable button (by its key), so the keyboard focus stays on it.
+ */
+const copyButton = (m, where) => {
+  const key = `copy-${where}-${m.accountId}-${m.id}`
+  return copying.has(mailKey(m))
+    ? iconButton('refresh', 'Copying…', () => undefined, { spin: true, busy: true, key })
+    : iconButton('copy', 'Copy mail', () => copyMail(m), { key })
+}
+
 /** Copies through the frame's clipboard, else through the worker (the frame may not have one). */
 async function copyText(text, done) {
   let ok = false
@@ -1066,6 +1108,8 @@ function iconButton(name, title, onclick, opts = {}) {
     'button',
     {
       class: `icon-btn${opts.cls ? ` ${opts.cls}` : ''}${opts.on ? ' on' : ''}`,
+      key: opts.key,
+      'aria-busy': opts.busy ? 'true' : null,
       'aria-pressed': opts.on === undefined ? null : String(!!opts.on),
       title,
       'aria-label': title,
@@ -1255,15 +1299,14 @@ function mailRow(m, sent = false) {
       h('div', { class: 'subject' }, m.subject || '(no subject)'),
       m.snippet ? h('div', { class: 'snippet' }, m.snippet) : null
     ),
-    // Sent mail: nothing to mark or archive from the row.
-    sent
-      ? null
-      : h(
-          'div',
-          { class: 'acts' },
-          iconButton(m.unread ? 'read' : 'unread', m.unread ? 'Mark as read' : 'Mark as unread', () => setRead(m, m.unread)),
-          iconButton('archive', 'Archive', () => archive(m))
-        )
+    // Sent mail: nothing to mark or archive from the row, only to copy.
+    h(
+      'div',
+      { class: `acts${copying.has(mailKey(m)) ? ' busy' : ''}` },
+      copyButton(m, 'row'),
+      sent ? null : iconButton(m.unread ? 'read' : 'unread', m.unread ? 'Mark as read' : 'Mark as unread', () => setRead(m, m.unread)),
+      sent ? null : iconButton('archive', 'Archive', () => archive(m))
+    )
   )
 }
 
@@ -1503,6 +1546,7 @@ function mailScreen() {
     h('button', { class: 'btn', disabled: S.mailLoading || busy(), onclick: () => reply(false) }, icon('reply'), 'Reply'),
     h('button', { class: 'btn', disabled: S.mailLoading || busy(), onclick: () => reply(true) }, icon('replyAll'), 'Reply all'),
     h('div', { class: 'spacer' }),
+    copyButton(m, 'bar'),
     S.mailFromSent
       ? null
       : [

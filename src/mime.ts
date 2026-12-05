@@ -210,7 +210,8 @@ export type Parsed = {
   headers: Record<string, string>
   html: string | null
   text: string | null
-  files: { name: string; size: number }[]
+  /** `cid`: the file's Content-ID, when it has one (an HTML body may show it inline). */
+  files: { name: string; size: number; cid?: string }[]
   /** Parts inside the mail by Content-ID (no < >), for cid: images; only when asked for. */
   inline: Record<string, { type: string; base64: string; size: number }>
   /** The attached files' bytes, in the order of `files`; only when asked for. */
@@ -334,7 +335,7 @@ export function parseMessage(raw: string, options: { inline?: boolean; files?: b
     if (options.inline && cid && body.bytes) out.inline[cid] = { type, base64: Buffer.from(body.bytes).toString('base64'), size: body.bytes.length }
     const attached = /^\s*attachment/i.test(disposition) || type === 'message/rfc822'
     if (rawName || attached) {
-      out.files.push({ name: rawName ? decodeHeader(rawName) : type === 'message/rfc822' ? 'message.eml' : 'file', size })
+      out.files.push({ name: rawName ? decodeHeader(rawName) : type === 'message/rfc822' ? 'message.eml' : 'file', size, ...(cid ? { cid } : {}) })
       out.fileData?.push({ type, base64: Buffer.from(body.bytes ?? Buffer.from(body.text, 'utf8')).toString('base64') })
       return
     }

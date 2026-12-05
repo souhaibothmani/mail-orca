@@ -109,15 +109,16 @@ function gmailSummary(accountId: string, m: GMessage): MailSummary {
 }
 
 /** The best body of a Gmail payload (HTML over text) and the attached files. */
-export function gmailBody(payload: GPart | undefined): { html: string | null; text: string | null; files: { name: string; size: number }[]; parts: GPart[] } {
+export function gmailBody(payload: GPart | undefined): { html: string | null; text: string | null; files: MailFull['files']; parts: GPart[] } {
   let html: string | null = null
   let text: string | null = null
-  const files: { name: string; size: number }[] = []
+  const files: MailFull['files'] = []
   const parts: GPart[] = []
   const walk = (p: GPart | undefined) => {
     if (!p) return
     if (p.filename && p.body?.attachmentId) {
-      files.push({ name: p.filename, size: p.body.size ?? 0 })
+      const cid = cidOf(p.headers?.find((h) => h.name.toLowerCase() === 'content-id')?.value)
+      files.push({ name: p.filename, size: p.body.size ?? 0, ...(cid ? { cid } : {}) })
       parts.push(p)
       return
     }

@@ -1441,3 +1441,8 @@ h2.sec .num,
   color: var(--fg);
   font-size: 11px;
 }
+
+/* A row whose mail is being copied keeps its buttons, so the turning one shows. */
+.mail .acts.busy {
+  display: flex;
+}

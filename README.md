@@ -15,7 +15,9 @@ Gmail, Outlook and Zoho Mail in Orca's right sidebar. Every inbox in one list, o
    tells the sender that the mail was opened, as in most mail apps. **Attachments**: pictures show
    as small squares (a click opens them big, the corner button saves them); any other file is a
    card that saves it with Orca's save dialog. Files up to 15 MB; a long download may ask for a
-   second click on Save.
+   second click on Save. **Copy mail** (a row's copy button, or the open mail's): subject, From,
+   To, Cc, date, file names and the body as plain text; on macOS the attached files too (up to 20
+   files and 25 MB, the rest by name only), pasted as files in Finder, Mail or a chat.
 3. **Compose**: From (for a new mail), To, Cc, Subject, the text. From the 4th letter in To or Cc,
    a list suggests people: at once from everyone seen in your inboxes, on mails you opened, and
    people you wrote to; a moment later also from the mailbox's own search (Gmail search, Outlook
@@ -237,6 +239,7 @@ orca plugin validate .
 orca plugin dev watch .   # load into Orca, reload on save
 python3 -m http.server 8790 --bind 127.0.0.1 --directory .   # dev/harness.html with dev/mock.js
 CHROME=/path/to/chrome-headless-shell node dev/xss-check.mjs  # attacks the mail body under the panel's CSP
+PORT=8790 CHROME=/path/to/chrome-headless-shell node dev/copy-check.mjs  # Copy mail buttons, against the mock
 ```
 
 Run `dev/xss-check.mjs` after any change to `panel/mailbody.js`: the panel frame can reach every

@@ -15,6 +15,9 @@ import { appleMail, listMailAccounts, mailRunning, osascriptRunner } from './app
 import type { Runner } from './applemail'
 import { call, cidOf, gmail, outlook, zoho, zohoMailHost } from './providers'
 import type { MailApi } from './providers'
+import { clearCopies, copyToClipboard } from './clip'
+import type { ClipFile } from './clip'
+import { COPY_MAX_BYTES, COPY_MAX_FILES, fitName, mailText, pickFiles } from './copy'
 import type {
   Account,
   AccountsState,
@@ -45,8 +48,10 @@ const TICK_MS = 60_000
 /** An archive or read change answers the panel after this long at most (see settle). */
 let SETTLE_MS = 8_000
 /** Tests: short limits, so a slow server needs no real wait. null = the real ones. */
-export function useTimings(t: { settle: number; answer: number; reload: number; send: number; search: number } | null): void {
+export function useTimings(t: { settle: number; answer: number; reload: number; send: number; search: number; copy?: number; copyFiles?: number } | null): void {
   SETTLE_MS = t?.settle ?? 8_000
+  COPY_ANSWER_MS = t?.copy ?? 100_000
+  COPY_FILES_MS = t?.copyFiles ?? 70_000
   ANSWER_MS = t?.answer ?? 25_000
   RELOAD_ANSWER_MS = t?.reload ?? 22_000
   SEND_ANSWER_MS = t?.send ?? 20_000
@@ -60,6 +65,12 @@ let RELOAD_ANSWER_MS = 22_000
 let SEND_ANSWER_MS = 20_000
 /** A mailbox's part of a search answers within this, or is left out (listed as failed). */
 const SEARCH_MAIL_MS = 20_000
+/** "Copy mail" answers within this (the panel waits 120 s, Orca's longest request). */
+let COPY_ANSWER_MS = 100_000
+/** Attached files not downloaded this long after a copy started go by name only. */
+let COPY_FILES_MS = 70_000
+/** Files of one copy downloaded at once. */
+const COPY_AT_ONCE = 3
 /** A Sent folder read is shown again without a new read for this long. */
 const SENT_KEPT_MS = 60_000
 /** Results per mailbox for one search. */
@@ -115,44 +126,22 @@ async function useKeychain(orca: OrcaWorkerApi): Promise<boolean | null> {
   }
 }
 
-/** The clipboard commands of each system, tried in order. */
-const CLIPBOARD: Record<string, [string, string[]][]> = {
-  darwin: [['/usr/bin/pbcopy', []]],
-  linux: [
-    ['wl-copy', []],
-    ['xclip', ['-selection', 'clipboard']],
-    ['xsel', ['--clipboard', '--input']]
-  ]
+/**
+ * The clipboard: clip.ts (text, and files on macOS). Tests swap it for a fake, and say whether the
+ * fake takes files (`files`), so no osascript runs.
+ */
+type Copier = (text: string, files: ClipFile[], dir: string) => Promise<{ files: boolean }>
+let copier: Copier = copyToClipboard
+let copiesFiles = () => process.platform === 'darwin'
+export function useClipboard(fake: { copy: Copier; files: boolean } | null): void {
+  copier = fake?.copy ?? copyToClipboard
+  copiesFiles = fake ? () => fake.files : () => process.platform === 'darwin'
 }
-
-/** Puts text on the clipboard with the system's own command; fails when none works. */
-export async function copyToClipboard(text: string): Promise<void> {
-  const { spawn } = await import('node:child_process')
-  for (const [bin, args] of CLIPBOARD[process.platform] ?? []) {
-    const ok = await new Promise<boolean>((done) => {
-      try {
-        const child = spawn(bin, args, { stdio: ['pipe', 'ignore', 'ignore'] })
-        const timer = setTimeout(() => {
-          child.kill()
-          done(false)
-        }, 3000)
-        child.on('error', () => {
-          clearTimeout(timer)
-          done(false)
-        })
-        child.on('close', (code) => {
-          clearTimeout(timer)
-          done(code === 0)
-        })
-        child.stdin?.on('error', () => undefined)
-        child.stdin?.end(text)
-      } catch {
-        done(false)
-      }
-    })
-    if (ok) return
-  }
-  throw fail('unavailable', 'No clipboard here. Open "Show the prompt", select it and copy it by hand.')
+/** Where copied files are written for the clipboard (clip.ts deletes them after a day). */
+async function copyDir(): Promise<string> {
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  return join(tmpdir(), 'mail-orca-copies')
 }
 
 let stopNotifier: (() => void) | null = null
@@ -183,6 +172,8 @@ export function useAppleMailRunner(runner: Runner | null): void {
 
 export default function activate(orca: OrcaWorkerApi): void {
   const log = (m: string) => orca.log(m)
+  // Files copied more than a day ago go, even when nobody copies again.
+  void copyDir().then((dir) => clearCopies(dir)).catch(() => undefined)
   const runner: Runner = testRunner ?? osascriptRunner(log)
   const notifier = createNotifier(
     orca as unknown as Parameters<typeof createNotifier>[0],
@@ -1446,9 +1437,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  orca.panels.handle('mail.file', async ({ accountId, id, index }) => {
-    if (!Number.isInteger(index) || index < 0 || index > 200) throw new Error('Unknown attachment.')
-    const account = await accountOf(accountId)
+  /** The download of one attached file: the one already on its way or done, else a new one. */
+  function fileJob(account: Account, id: string, index: number): Promise<FileJob> {
+    const accountId = account.id
     const key = `${accountId}\n${id}\n${index}`
     let job = fileJobs.get(key)
     if (!job) {
@@ -1473,6 +1464,12 @@ export default function activate(orca: OrcaWorkerApi): void {
         () => fileJobs.get(key) === job && fileJobs.delete(key)
       )
     }
+    return job
+  }
+
+  orca.panels.handle('mail.file', async ({ accountId, id, index }) => {
+    if (!Number.isInteger(index) || index < 0 || index > 200) throw new Error('Unknown attachment.')
+    const job = fileJob(await accountOf(accountId), id, index)
     // Still downloading: the panel asks again in a moment (Orca ends a request after 30 s).
     const f = await within<FileJob | 'wait'>(job, ANSWER_MS, () => 'wait')
     if (f === 'wait') return { wait: true as const }
@@ -1561,9 +1558,75 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** A web link in Orca's own browser (the panel asked the person where to open it). */
   orca.panels.handle('clipboard.copy', async ({ text }) => {
     if (typeof text !== 'string' || !text || text.length > 20_000) throw fail('invalid_params', 'Nothing to copy.')
-    await copyToClipboard(text)
+    await copier(text, [], await copyDir())
     return { ok: true as const }
   })
+
+  /**
+   * "Copy mail": the mail as text, and on macOS its attached files, on the clipboard. Files not
+   * downloaded by COPY_FILES_MS go by name only, so the answer comes within COPY_ANSWER_MS (the
+   * panel waits 120 s). Too late, or the panel gone: the clipboard is left alone.
+   */
+  orca.panels.handle('mail.copy', async ({ accountId, id }, context) => {
+    let late = false
+    try {
+      return await within(copyMail(accountId, id, Date.now(), () => late || context?.signal?.aborted === true), COPY_ANSWER_MS, () => {
+        late = true
+        throw fail('unavailable', 'Copying took too long. Try again in a moment.')
+      })
+    } finally {
+      // Answered (or failed): nothing is copied after this.
+      late = true
+    }
+  })
+
+  async function copyMail(accountId: string, id: string, started: number, stopped: () => boolean): Promise<{ files: number; skipped: number; textOnly: boolean }> {
+    const account = await accountOf(accountId)
+    const { mail } = await within(fullMail(account, id), ANSWER_MS, slowAnswer)
+    const listed = mail.files ?? []
+    const plan = pickFiles(listed, mail.html, { maxFiles: COPY_MAX_FILES, maxBytes: COPY_MAX_BYTES, perFile: FILE_MAX_BYTES })
+    const text = mailText(
+      mail,
+      listed.filter((_, i) => !plan.inline.includes(i)).map((f) => f.name)
+    )
+    const hasFiles = plan.take.length + plan.skipped.length > 0
+    const dir = await copyDir()
+    if (!copiesFiles() || !plan.take.length) {
+      if (stopped()) throw fail('cancelled', 'Copy stopped.')
+      await copier(text, [], dir)
+      return { files: 0, skipped: copiesFiles() ? plan.skipped.length : 0, textOnly: hasFiles && !copiesFiles() }
+    }
+    // A few downloads at once; each one shared with the panel's own (mail.file).
+    const deadline = started + COPY_FILES_MS
+    const got = new Map<number, ClipFile>()
+    let bytes = 0
+    const queue = [...plan.take]
+    const next = async () => {
+      for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
+        const left = deadline - Date.now()
+        if (left <= 0 || stopped()) return
+        const index = i
+        const f = await within(fileJob(account, id, index).catch(() => null), left, () => null)
+        if (!f || bytes + f.size > COPY_MAX_BYTES) continue
+        bytes += f.size
+        got.set(index, { name: fitName(listed[index]?.name || f.name), data: Buffer.from(f.base64, 'base64') })
+      }
+    }
+    // Zoho and Apple Mail read each file out of the whole source: one at a time, to hold one copy.
+    const atOnce = account.provider === 'gmail' || account.provider === 'outlook' ? COPY_AT_ONCE : 1
+    await Promise.all(Array.from({ length: Math.min(atOnce, queue.length) }, next))
+    const files = plan.take.flatMap((i) => (got.has(i) ? [got.get(i) as ClipFile] : []))
+    if (stopped()) throw fail('cancelled', 'Copy stopped.')
+    // The files could not be written (disk full, a name the disk refuses): the text still goes.
+    const done = await copier(text, files, dir).catch(async (e: Error) => {
+      // No clipboard at all: trying the text again would only fail again.
+      if (!files.length || stopped() || (e as Fail).code === 'unavailable') throw e
+      log(`copy: files not copied: ${e.message}`)
+      return copier(text, [], dir)
+    })
+    if (!done.files && files.length) return { files: 0, skipped: 0, textOnly: true }
+    return { files: done.files ? files.length : 0, skipped: plan.skipped.length + plan.take.length - files.length, textOnly: false }
+  }
 
   orca.panels.handle('link.orca', async ({ url }) => {
     await openInOrca(String(url ?? ''))

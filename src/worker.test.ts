@@ -898,6 +898,59 @@ test('attachments: a file comes in pieces; a picture is told by its bytes; a wro
   await assert.rejects(worker.request('mail.file', { ...g, index: -1 }))
 })
 
+test('copy mail: the text with people, date and file names, and the files where files are copied', async () => {
+  const { api, worker } = await ready()
+  const copies: { text: string; files: { name: string; data: Uint8Array }[]; dir: string }[] = []
+  main.useClipboard({ files: true, copy: async (text, files, dir) => (copies.push({ text, files, dir }), { files: files.length > 0 }) })
+  try {
+    const g = { accountId: 'gmail:me@gmail.com', id: 'g1' }
+    assert.deepEqual(await worker.request('mail.copy', g), { files: 1, skipped: 0, textOnly: false })
+    assert.match(copies[0].text, /^Subject: Plan\nFrom: Ann <ann@a\.com>\nTo: Me G <me@gmail\.com>\nCc: Ruben Van Dam <ruben@boi\.test>\nDate: [^\n]*\nAttachments: logo\.jpg\n\nBody of g1\n$/)
+    assert.equal(copies[0].files[0].name, 'logo.jpg')
+    assert.deepEqual([...copies[0].files[0].data], [0xff, 0xd8, 0xff, 0xe0])
+    assert.match(copies[0].dir, /mail-orca-copies$/)
+    // Outlook: the HTML body made text; its inline logo is not a file; the mail stays unread.
+    const o = { accountId: 'outlook:me@outlook.com', id: 'o1' }
+    assert.deepEqual(await worker.request('mail.copy', o), { files: 1, skipped: 0, textOnly: false })
+    assert.match(copies[1].text, /^Subject: Hello\nFrom: Cy <cy@c\.io>\nTo: me@outlook\.com\nDate: [^\n]*\nAttachments: a\.pdf\n\nHi\n$/)
+    assert.deepEqual(copies[1].files.map((f) => f.name), ['a.pdf'])
+    assert.ok(!api.calls.some((c) => c.method === 'PATCH' || /\/modify$/.test(c.url)), 'copying marks nothing read')
+    // Files not there in time go by name only; the text still goes.
+    main.useTimings({ settle: 8_000, answer: 25_000, reload: 22_000, send: 20_000, search: 15_000, copyFiles: 0 })
+    assert.deepEqual(await worker.request('mail.copy', o), { files: 0, skipped: 1, textOnly: false })
+    assert.equal(copies[2].files.length, 0)
+    main.useTimings(null)
+    // Where files are not copied: no download at all, the text only, and the answer says so.
+    main.useClipboard({ files: false, copy: async (text, files) => (copies.push({ text, files, dir: '' }), { files: false }) })
+    const before = api.calls.length
+    assert.deepEqual(await worker.request('mail.copy', g), { files: 0, skipped: 0, textOnly: true })
+    assert.ok(!api.calls.slice(before).some((c) => c.url.includes('/attachments/')))
+    // The same clipboard for a plain text copy.
+    await worker.request('clipboard.copy', { text: 'prompt' })
+    assert.equal(copies.at(-1)?.text, 'prompt')
+    assert.equal(copies.at(-1)?.files.length, 0)
+    // The files cannot be written (a full disk): the text still goes, and the answer says so.
+    main.useClipboard({
+      files: true,
+      copy: async (text, files) => {
+        if (files.length) throw new Error('ENOSPC')
+        copies.push({ text, files, dir: '' })
+        return { files: false }
+      }
+    })
+    assert.deepEqual(await worker.request('mail.copy', o), { files: 0, skipped: 0, textOnly: true })
+    assert.match(copies.at(-1)?.text ?? '', /^Subject: Hello\n/)
+    // No clipboard at all: the panel hears why.
+    main.useClipboard({ files: false, copy: async () => Promise.reject(Object.assign(new Error('No clipboard here.'), { code: 'unavailable' })) })
+    await assert.rejects(worker.request('mail.copy', g), /No clipboard here/)
+    await assert.rejects(worker.request('mail.copy', { ...g, id: 'nope' }))
+  } finally {
+    main.useClipboard(null)
+    main.useTimings(null)
+  }
+  await worker.deactivate()
+})
+
 test('images of a mail: a web image downloaded once, and cid: images from Gmail and Outlook', async () => {
   const { api, worker } = await ready()
   const { useTransport } = await import('./images')
