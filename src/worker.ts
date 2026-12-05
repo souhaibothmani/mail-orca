@@ -13,11 +13,12 @@ import { remember, score, suggest } from './people'
 import type { Index } from './people'
 import { appleMail, listMailAccounts, mailRunning, osascriptRunner } from './applemail'
 import type { Runner } from './applemail'
-import { call, cidOf, gmail, outlook, zoho, zohoMailHost } from './providers'
+import { call, cidOf, gmail, outlook, threadOrder, zoho, zohoMailHost } from './providers'
 import type { MailApi } from './providers'
 import { clearCopies, copyToClipboard } from './clip'
 import type { ClipFile } from './clip'
-import { COPY_MAX_BYTES, COPY_MAX_FILES, fitName, mailText, pickFiles } from './copy'
+import { COPY_MAX_BYTES, COPY_MAX_FILES, fitName, pickFiles, threadText } from './copy'
+import type { ThreadPart } from './copy'
 import type {
   Account,
   AccountsState,
@@ -69,6 +70,8 @@ const SEARCH_MAIL_MS = 20_000
 let COPY_ANSWER_MS = 100_000
 /** Attached files not downloaded this long after a copy started go by name only. */
 let COPY_FILES_MS = 70_000
+/** The other messages of a conversation are read for "Copy mail" within this; later ones are left out. */
+const COPY_THREAD_MS = 30_000
 /** Files of one copy downloaded at once. */
 const COPY_AT_ONCE = 3
 /** A Sent folder read is shown again without a new read for this long. */
@@ -1155,6 +1158,51 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** What the provider kept of an opened mail for its files and images, if it is still kept. */
   const rawOf = (accountId: string, id: string) => opened.get(key(accountId, id))?.raw
 
+  // ---------- conversations ----------
+
+  /** A mail's conversation as last read, a minute (the panel asks on every open). */
+  const threads = new Map<string, { at: number; rows: MailSummary[] }>()
+  const THREAD_KEPT_MS = 60_000
+  /** A row of a conversation: no body, no files, nothing heavy. */
+  const rowOf = (m: MailSummary): MailSummary => ({
+    accountId: m.accountId,
+    id: m.id,
+    threadId: m.threadId,
+    from: m.from,
+    subject: m.subject,
+    snippet: m.snippet,
+    date: m.date,
+    unread: m.unread,
+    attachments: m.attachments,
+    ...(m.to ? { to: m.to.slice(0, 10) } : {})
+  })
+
+  /** The conversation of a mail, oldest first, the mail included; the mail alone when it cannot be read. */
+  async function threadOf(account: Account, id: string): Promise<MailSummary[]> {
+    const k = key(account.id, id)
+    const hit = threads.get(k)
+    if (hit && Date.now() - hit.at < THREAD_KEPT_MS) return hit.rows
+    const { mail } = await fullMail(account, id)
+    let rows: MailSummary[]
+    try {
+      rows = await apiFor(account).thread(mail)
+    } catch (e) {
+      log(`thread on ${kindOf(account.id)}: ${(e as Error).message}`)
+      rows = []
+    }
+    if (!rows.some((r) => r.id === id)) rows = threadOrder([...rows, mail])
+    rows = rows.map(rowOf)
+    threads.set(k, { at: Date.now(), rows })
+    // A small map: the oldest go first.
+    while (threads.size > 100) threads.delete(threads.keys().next().value as string)
+    return rows
+  }
+
+  orca.panels.handle('mail.thread', async ({ accountId, id }) => {
+    const account = await accountOf(accountId)
+    return { mails: await within(threadOf(account, id), ANSWER_MS, slowAnswer) }
+  })
+
   orca.panels.handle('mail.open', ({ accountId, id, unread }) => within(openMail(accountId, id, unread === true), ANSWER_MS, slowAnswer))
 
   /** `shownUnread`: the panel's row says unread (a search hit may not be among the kept rows). */
@@ -1310,6 +1358,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const reply = out.reply ? { mail: (await fullMail(account, out.reply.id)).mail, all: out.reply.all } : undefined
       posted = true
       await api.send({ to: to.people, cc: cc.people, subject: out.subject, text: out.body, reply }, out.draft)
+      // A conversation shown again shows this mail too.
+      threads.clear()
       // The Sent folder changed: the next look reads it again.
       if (!out.draft) {
         sentKept.delete(out.accountId)
@@ -1580,15 +1630,42 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  /**
+   * The text of "Copy mail": the whole conversation, oldest first, each message with its sender,
+   * recipients, date and own words. Messages not read by COPY_THREAD_MS are named as left out; the
+   * files on the clipboard stay those of the mail that was copied.
+   */
+  async function conversationText(account: Account, mail: MailFull, files: string[], started: number): Promise<string> {
+    const deadline = started + COPY_THREAD_MS
+    const rows = (await within(threadOf(account, mail.id).catch(() => null), Math.max(0, deadline - Date.now()), () => null)) ?? [mail]
+    const parts = new Map<string, ThreadPart>([[mail.id, { mail, files }]])
+    const queue = rows.filter((r) => r.id !== mail.id)
+    const next = async () => {
+      for (let r = queue.shift(); r; r = queue.shift()) {
+        const left = deadline - Date.now()
+        if (left <= 0) return
+        // Only the text is needed: read without keeping it, so the mails kept for the panel (and the
+        // copied mail's source, for its files) stay kept.
+        const kept = opened.get(key(account.id, r.id))?.mail
+        const m = kept ?? (await within(apiFor(account).get(r.id).then(({ raw: _raw, ...mail }) => mail as MailFull).catch(() => null), left, () => null))
+        if (!m) continue
+        const inline = pickFiles(m.files ?? [], m.html).inline
+        parts.set(r.id, { mail: m, files: (m.files ?? []).filter((_, i) => !inline.includes(i)).map((f) => f.name) })
+      }
+    }
+    // Apple Mail and Zoho read one source at a time.
+    const atOnce = account.provider === 'gmail' || account.provider === 'outlook' ? 3 : 1
+    await Promise.all(Array.from({ length: Math.min(atOnce, queue.length) }, next))
+    const ordered = rows.flatMap((r) => (parts.has(r.id) ? [parts.get(r.id) as ThreadPart] : []))
+    return threadText(ordered.length ? ordered : [{ mail, files }], rows.length - ordered.length)
+  }
+
   async function copyMail(accountId: string, id: string, started: number, stopped: () => boolean): Promise<{ files: number; skipped: number; textOnly: boolean }> {
     const account = await accountOf(accountId)
     const { mail } = await within(fullMail(account, id), ANSWER_MS, slowAnswer)
     const listed = mail.files ?? []
     const plan = pickFiles(listed, mail.html, { maxFiles: COPY_MAX_FILES, maxBytes: COPY_MAX_BYTES, perFile: FILE_MAX_BYTES })
-    const text = mailText(
-      mail,
-      listed.filter((_, i) => !plan.inline.includes(i)).map((f) => f.name)
-    )
+    const text = await conversationText(account, mail, listed.filter((_, i) => !plan.inline.includes(i)).map((f) => f.name), started)
     const hasFiles = plan.take.length + plan.skipped.length > 0
     const dir = await copyDir()
     if (!copiesFiles() || !plan.take.length) {

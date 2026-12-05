@@ -29,7 +29,11 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
       from: 'Ann <ann@a.com>',
       subject: 'Plan'
     },
-    { id: 'g2', threadId: 'gt2', labelIds: ['INBOX'], snippet: 'old', internalDate: '1000', from: 'bob@b.io', subject: 'Old' }
+    { id: 'g2', threadId: 'gt2', labelIds: ['INBOX'], snippet: 'old', internalDate: '1000', from: 'bob@b.io', subject: 'Old' },
+    // The first message of g1's conversation, sent by me (not in the inbox).
+    { id: 'g0', threadId: 'gt1', labelIds: ['SENT'], snippet: 'Can you send the plan?', internalDate: '2000', from: 'Me G <me@gmail.com>', subject: 'Plan' },
+    // A draft reply in the same conversation: never shown in it.
+    { id: 'gd', threadId: 'gt1', labelIds: ['DRAFT'], snippet: 'unsent', internalDate: '4000', from: 'Me G <me@gmail.com>', subject: 'Unsent' }
   ]
   const outlook = [
     {
@@ -96,6 +100,13 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
         return json({ messages: q.startsWith('ruben') ? [{ id: 'g1' }] : [] })
       }
       if (path.startsWith('/messages?labelIds=SENT')) return json({ messages: [{ id: 'g2' }] })
+      const th = /^\/threads\/([^?]+)\?/.exec(path)
+      if (th)
+        return json({
+          messages: gmail
+            .filter((m) => m.threadId === th[1])
+            .map((m) => ({ id: m.id, threadId: m.threadId, labelIds: m.labelIds, snippet: m.snippet, internalDate: m.internalDate, payload: { mimeType: 'text/plain', headers: [{ name: 'From', value: m.from }, { name: 'Subject', value: m.subject }, { name: 'To', value: 'Me G <me@gmail.com>' }] } }))
+        })
       if (path.startsWith('/messages?labelIds=INBOX&labelIds=UNREAD'))
         return json({
           messages: gmail.filter((m) => m.labelIds.includes('INBOX') && m.labelIds.includes('UNREAD')).map((m) => ({ id: m.id }))
@@ -162,6 +173,16 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
     if (url.startsWith(M)) {
       const path = url.slice(M.length)
       if (path.startsWith('/mailFolders/inbox/messages')) return json({ value: outlook })
+      if (path.startsWith('/messages?$filter=')) {
+        calls.at(-1)!.url = decodeURIComponent(url)
+        return json({
+          value: [
+            { id: 'o1', conversationId: 'oc1', subject: 'Report', receivedDateTime: '2026-12-02T10:00:00Z', from: { emailAddress: { address: 'cfo@corp.test' } }, isDraft: false },
+            { id: 'o-draft', conversationId: 'oc1', subject: 'Re: Report', receivedDateTime: '2026-12-03T10:00:00Z', isDraft: true },
+            { id: 'o-junk', conversationId: 'oc1', subject: 'Report', receivedDateTime: '2026-12-03T11:00:00Z', parentFolderId: 'F-JUNK', isDraft: false }
+          ]
+        })
+      }
       if (path.startsWith('/mailFolders/sentitems/messages'))
         return json({
           value: [{ id: 'os1', subject: 'Sent one', isRead: true, sentDateTime: '2026-12-01T10:00:00Z', from: { emailAddress: { address: 'me@outlook.com' } }, toRecipients: [{ emailAddress: { name: 'Bob', address: 'bob@b.io' } }] }]
@@ -905,7 +926,8 @@ test('copy mail: the text with people, date and file names, and the files where 
   try {
     const g = { accountId: 'gmail:me@gmail.com', id: 'g1' }
     assert.deepEqual(await worker.request('mail.copy', g), { files: 1, skipped: 0, textOnly: false })
-    assert.match(copies[0].text, /^Subject: Plan\nFrom: Ann <ann@a\.com>\nTo: Me G <me@gmail\.com>\nCc: Ruben Van Dam <ruben@boi\.test>\nDate: [^\n]*\nAttachments: logo\.jpg\n\nBody of g1\n$/)
+    // g1 is the second message of its conversation: the whole of it is copied, g1 last.
+    assert.match(copies[0].text, /^Conversation: Plan \(2 messages\)\n[\s\S]*\n\nSubject: Plan\nFrom: Ann <ann@a\.com>\nTo: Me G <me@gmail\.com>\nCc: Ruben Van Dam <ruben@boi\.test>\nDate: [^\n]*\nAttachments: logo\.jpg\n\nBody of g1\n$/)
     assert.equal(copies[0].files[0].name, 'logo.jpg')
     assert.deepEqual([...copies[0].files[0].data], [0xff, 0xd8, 0xff, 0xe0])
     assert.match(copies[0].dir, /mail-orca-copies$/)
@@ -1184,19 +1206,23 @@ test('search across mailboxes: each mailbox searches every folder, newest first;
   // Junk (and Deleted Items) stay out, as Gmail leaves out Spam and Trash.
   assert.deepEqual(r.results.map((m) => [m.accountId, m.id]), [
     ['outlook:me@outlook.com', 'o-arch'],
-    ['gmail:me@gmail.com', 'g1']
+    ['gmail:me@gmail.com', 'g1'],
+    // Sent mail is found too (g0, the start of g1's conversation).
+    ['gmail:me@gmail.com', 'g0']
   ])
   assert.deepEqual(r.failed, [])
   // g1 is in the kept inbox: no extra read for it.
   assert.ok(!api.calls.slice(before).some((c) => /\/messages\/g1\?format=metadata/.test(c.url)))
   const one = await worker.request('mail.search', { query: 'plan', view: 'gmail:me@gmail.com' })
-  assert.deepEqual(one.results.map((m) => m.id), ['g1'])
+  assert.deepEqual(one.results.map((m) => m.id), ['g1', 'g0'])
   const down = await worker.request('mail.search', { query: 'gmail-down', view: 'all' })
   assert.deepEqual(down.failed, ['Me@Gmail.com'])
   assert.deepEqual((await worker.request('mail.search', { query: 'p', view: 'all' })).results, [], 'one letter: nothing asked')
   // The Deleted Items and Junk ids are read once, not at every search.
   await worker.request('mail.search', { query: 'plan', view: 'all' })
-  assert.equal(api.calls.filter((c) => c.url.includes('/mailFolders/junkemail')).length, 1)
+  // At most once: an earlier test (a conversation read) may have read them already, as the ids are
+  // kept per mailbox for the whole worker.
+  assert.ok(api.calls.filter((c) => c.url.includes('/mailFolders/junkemail')).length <= 1)
   await worker.deactivate()
 })
 
@@ -1486,4 +1512,35 @@ test('Apple Mail Sent: ids "s:…", who it went to, open by that id, the next pa
   } finally {
     main.useAppleMailRunner(null)
   }
+})
+
+test('a conversation: its messages oldest first; Copy mail copies all of it, each without the quoted history', async () => {
+  const { worker } = await ready()
+  const g = { accountId: 'gmail:me@gmail.com', id: 'g1' }
+  const t = await worker.request('mail.thread', g)
+  assert.deepEqual(t.mails.map((m) => [m.id, m.from.email]), [['g0', 'me@gmail.com'], ['g1', 'ann@a.com']])
+  // Rows only: no body goes to the panel with them.
+  assert.ok(!('html' in t.mails[0]) && !('text' in t.mails[0]))
+  // A mail alone (no other message in its thread) is its own conversation.
+  assert.deepEqual((await worker.request('mail.thread', { accountId: 'gmail:me@gmail.com', id: 'g2' })).mails.map((m) => m.id), ['g2'])
+  const copies: { text: string }[] = []
+  main.useClipboard({ files: false, copy: async (text) => (copies.push({ text }), { files: false }) })
+  try {
+    await worker.request('mail.copy', g)
+    const text = copies[0].text
+    assert.match(text, /^Conversation: Plan \(2 messages\)\n\nSubject: Plan\nFrom: Me G <me@gmail\.com>/)
+    assert.ok(text.indexOf('Body of g0') < text.indexOf('Body of g1'))
+    assert.match(text, /\n----------\n/)
+  } finally {
+    main.useClipboard(null)
+  }
+  await worker.deactivate()
+})
+
+test('Outlook conversation: by conversationId, oldest first, without drafts, Junk or Deleted Items', async () => {
+  const { api, worker } = await ready()
+  const t = await worker.request('mail.thread', { accountId: 'outlook:me@outlook.com', id: 'o1' })
+  assert.deepEqual(t.mails.map((m) => m.id), ['o1'])
+  assert.ok(api.calls.some((c) => c.url.includes("$filter=conversationId eq '") && c.url.includes('isDraft')))
+  await worker.deactivate()
 })

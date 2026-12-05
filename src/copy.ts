@@ -102,3 +102,87 @@ export function fitName(name: string, max = 200, chars = 170): string {
   while (kept.length && !fits()) kept.pop()
   return kept.join('') + ext
 }
+
+/** An attribution line before a quoted reply: "On … wrote:", "Il … ha scritto:", and the like. */
+const ATTRIBUTION =
+  /^\s*(On .{4,200}wrote:|Il .{4,200}ha scritto:|Le .{4,200}a écrit ?:|Am .{4,200}schrieb .{1,100}:|El .{4,200}escribió:|Op .{4,200}schreef .{1,100}:)\s*$/i
+/** Where a top-posted original starts (Outlook writes no ">" marks). */
+const ORIGINAL = /^\s*-{2,}\s*(Original Message|Messaggio originale|Message d'origine|Ursprüngliche Nachricht|Mensaje original)\s*-{2,}\s*$/i
+/** Outlook's line of underscores counts only when the original's header follows it. */
+const UNDERSCORES = /^\s*_{10,}\s*$/
+const HEADER_LINE = /^\s*\**\s*(From|Da|De|Von|Van|Från|Fra|Od)\s*:/i
+
+/**
+ * A reply's own words: the quoted history under it left out (it is already in the conversation,
+ * message by message). Lines starting with ">", the "On … wrote:" line before them, and anything
+ * after an "Original Message" line or a long line of underscores (Outlook) go.
+ */
+export function withoutQuote(text: string): string {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  const out: string[] = []
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (ORIGINAL.test(line)) break
+    if (UNDERSCORES.test(line)) {
+      let j = i + 1
+      while (j < lines.length && !lines[j].trim()) j++
+      if (j < lines.length && HEADER_LINE.test(lines[j])) break
+    }
+    if (/^\s*>/.test(line)) continue
+    // The attribution, also folded over two lines, when quoted lines follow.
+    const nextQuoted = (j: number) => {
+      while (j < lines.length && !lines[j].trim()) j++
+      return j < lines.length && /^\s*>/.test(lines[j])
+    }
+    if (ATTRIBUTION.test(line) && nextQuoted(i + 1)) continue
+    if (i + 1 < lines.length && ATTRIBUTION.test(`${line} ${lines[i + 1]}`) && nextQuoted(i + 2)) {
+      i++
+      continue
+    }
+    out.push(line)
+  }
+  const kept = out.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+  // Nothing of its own (a bare forward): the whole text stays.
+  return kept || text.trim()
+}
+
+/** Where the quoted original starts in a reply's HTML: Outlook's, Gmail's and Apple Mail's markers. */
+const QUOTE_HTML = /<div[^>]*\bid=["']?(divRplyFwdMsg|appendonsend)\b|<div[^>]*\bclass=["'][^"']*\bgmail_quote\b/i
+/** Apple Mail's quoted parts: only they go (an answer may sit between two of them). */
+const CITE_HTML = /<blockquote[^>]*\btype=["']?cite\b[^>]*>[\s\S]*?<\/blockquote>/gi
+
+/** A reply's HTML without the quoted original under it (the HTML has no ">" lines to find). */
+export function ownHtml(html: string): string {
+  const m = QUOTE_HTML.exec(html)
+  const cut = m && m.index > 0 ? html.slice(0, m.index) : html
+  const own = cut.replace(CITE_HTML, '')
+  return own.replace(/<[^>]*>|&nbsp;|\s/g, '') ? own : cut
+}
+
+/** Fw:, Fwd:, I: (Italian), WG:, TR:, RV:: a forward, whose quoted part is the point of it. */
+export const isForward = (subject: string) => /^\s*(fw|fwd|i|wg|tr|rv|vs)\s*(\[\d+\])?\s*:/i.test(subject ?? '')
+
+/** A message's own words in a conversation: its quoted history left out, unless it is a forward. */
+export function ownText(mail: Pick<MailFull, 'subject' | 'html' | 'text'>): string {
+  if (isForward(mail.subject)) return bodyText(mail)
+  const text = (mail.text ?? '').replace(/\r\n?/g, '\n').trim()
+  if (text) return withoutQuote(text)
+  return mail.html ? withoutQuote(htmlToText(ownHtml(mail.html))) : ''
+}
+
+/** One message of a conversation to copy: the mail and the names of its attached files. */
+export type ThreadPart = { mail: Pick<MailFull, 'subject' | 'from' | 'to' | 'cc' | 'date' | 'html' | 'text'>; files: string[] }
+
+/**
+ * A whole conversation as text, oldest first: a first line with the subject and the count, then
+ * each message as `mailText` makes it (its quoted history left out), with a line between them.
+ * One message alone is `mailText` itself.
+ */
+export function threadText(parts: ThreadPart[], missing = 0): string {
+  if (parts.length === 1 && !missing) return mailText(parts[0].mail, parts[0].files)
+  const first = parts[0]?.mail.subject || '(no subject)'
+  const count = parts.length + missing
+  const head = `Conversation: ${first} (${count} messages${missing ? `, ${missing} could not be read and ${missing > 1 ? 'are' : 'is'} left out` : ''})`
+  const one = (p: ThreadPart) => mailText({ ...p.mail, text: ownText(p.mail), html: null }, p.files).trimEnd()
+  return `${head}\n\n${parts.map(one).join('\n\n----------\n\n')}\n`
+}

@@ -63,11 +63,13 @@ declare module 'orca' {
      */
     'mail.image': { input: MailRef & { src: string }; output: { data: string | null; pieces?: number; later?: boolean } }
     'link.orca': { input: { url: string }; output: { ok: true } }
+    /** The conversation of a mail, oldest first, the mail itself included: rows only, no bodies. */
+    'mail.thread': { input: MailRef; output: { mails: MailSummary[] } }
     /**
-     * The whole mail on the clipboard: subject, people, date, file names and the body as text; on
-     * macOS the attached files too (at most 20 and 25 MB; `skipped`: copied by name only). `textOnly`:
-     * the mail has files but only the text went (not macOS, or the Mac refused). The panel waits up
-     * to 120 s; the worker answers within 100 s.
+     * The whole conversation on the clipboard, oldest first: each message's people, date, file
+     * names and own words as text; on macOS the copied mail's attached files too (at most 20 and
+     * 25 MB; `skipped`: copied by name only). `textOnly`: the mail has files but only the text went
+     * (not macOS, or the Mac refused). The panel waits up to 120 s; the worker answers within 100 s.
      */
     'mail.copy': { input: MailRef; output: { files: number; skipped: number; textOnly: boolean } }
     /** Puts text on this machine's clipboard (the panel frame may have no clipboard of its own). */

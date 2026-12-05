@@ -20,6 +20,11 @@ export interface MailApi {
   /** A page of the Sent folder, newest first; each row also has its `to`. */
   listSent(cursor: string | null): Promise<Page>
   /**
+   * The conversation a mail is part of, oldest first, the mail itself included (from, to, date and
+   * the first words of each; no bodies). At most THREAD_MAX, the newest kept.
+   */
+  thread(mail: MailFull): Promise<MailSummary[]>
+  /**
    * One mail in full. `raw`, when given, is what the provider needs later for the mail's files and
    * images; the worker keeps it with the opened mail and passes it back, so the mail is not read again.
    */
@@ -61,6 +66,15 @@ async function pool<T, R>(items: T[], n: number, work: (item: T) => Promise<R>):
 }
 
 const PAGE_SIZE = 25
+/** Messages of one conversation, at most (the newest are kept). */
+export const THREAD_MAX = 50
+
+/** A conversation: oldest first, each message once, the newest THREAD_MAX. */
+export function threadOrder(rows: MailSummary[]): MailSummary[] {
+  const seen = new Set<string>()
+  const one = rows.filter((m) => !seen.has(m.id) && seen.add(m.id))
+  return one.sort((a, b) => a.date - b.date).slice(-THREAD_MAX)
+}
 
 const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", nbsp: ' ' }
 /** Gmail's snippet comes HTML-escaped. */
@@ -183,6 +197,15 @@ export function gmail(accountId: string, me: Person, http: Http): MailApi {
         return gmailSummary(accountId, await meta(id))
       })
       return { mails, next: page.nextPageToken ?? null }
+    },
+    async thread(mail) {
+      const t = await http<{ messages?: GMessage[] }>(
+        'GET',
+        `${GMAIL}/threads/${encodeURIComponent(mail.threadId)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date&fields=messages(id,threadId,labelIds,snippet,internalDate,payload(mimeType,headers))`
+      )
+      // Trash, spam and drafts stay out, as in Gmail's own conversation view (a draft was never sent).
+      const rows = (t.messages ?? []).filter((m) => !(m.labelIds ?? []).some((l) => l === 'TRASH' || l === 'SPAM' || l === 'DRAFT')).map((m) => gmailSummary(accountId, m))
+      return threadOrder(rows)
     },
     async listSent(cursor) {
       const page = await http<{ messages?: { id: string }[]; nextPageToken?: string }>(
@@ -365,6 +388,20 @@ export function outlook(accountId: string, http: Http): MailApi {
           : `${GRAPH}/mailFolders/inbox/messages?$top=${PAGE_SIZE}&$select=${SUMMARY_FIELDS}&$orderby=receivedDateTime%20desc`
       const page = await http<{ value?: GraphMessage[]; '@odata.nextLink'?: string }>('GET', url)
       return { mails: (page.value ?? []).map((m) => outlookSummary(accountId, m)), next: page['@odata.nextLink'] ?? null }
+    },
+    async thread(mail) {
+      // Graph cannot sort a conversationId filter on the server: the order is made here. One page
+      // (THREAD_MAX): a longer conversation shows THREAD_MAX of its messages, not always the newest.
+      const cid = mail.threadId.replace(/'/g, "''")
+      const [page, skip] = await Promise.all([
+        http<{ value?: (GraphMessage & { parentFolderId?: string; isDraft?: boolean })[] }>(
+          'GET',
+          `${GRAPH}/messages?$filter=${encodeURIComponent(`conversationId eq '${cid}'`)}&$top=${THREAD_MAX}&$select=${SUMMARY_FIELDS},toRecipients,sentDateTime,parentFolderId,isDraft`
+        ),
+        trashFolders()
+      ])
+      // Deleted Items, Junk and drafts (never sent) stay out.
+      return threadOrder((page.value ?? []).filter((m) => m.isDraft !== true && (!m.parentFolderId || !skip.has(m.parentFolderId))).map((m) => outlookSummary(accountId, m)))
     },
     async listSent(cursor) {
       const url =
@@ -610,6 +647,19 @@ export function zoho(accountId: string, zohoAccountId: string, region: string, m
       const rows = (await data<ZMail[]>('GET', `${base}/messages/view?folderId=${folder}&start=${start}&limit=${PAGE_SIZE}`)) ?? []
       const mails = rows.map((m) => zohoSummary(accountId, m)).filter((m): m is MailSummary => m !== null)
       return { mails, next: rows.length >= PAGE_SIZE ? String(start + PAGE_SIZE) : null }
+    },
+    async thread(mail) {
+      // Zoho groups a conversation under a threadId (it may be the first message's own id).
+      if (!/^\d+$/.test(mail.threadId)) return [mail]
+      // Sent replies and the recipients come only when asked for.
+      const rows = (await data<ZMail[]>('GET', `${base}/messages/view?threadId=${mail.threadId}&start=1&limit=${THREAD_MAX}&includesent=true&includeto=true`)) ?? []
+      // Only this conversation's rows, whatever Zoho answers for a threadId it does not know.
+      const ours = rows.filter((m) => String(m.threadId ?? '') === mail.threadId || String(m.messageId ?? '') === mail.threadId)
+      const list = ours.flatMap((m) => {
+        const row = zohoSummary(accountId, m)
+        return row ? [{ ...row, to: zohoPeople(m.toAddress) }] : []
+      })
+      return threadOrder(list.some((m) => m.id === mail.id) ? list : [...list, mail])
     },
     async listSent(cursor) {
       const folder = (await folders()).sent

@@ -82,6 +82,8 @@ function fakeZoho() {
     if (path === '/accounts') return ok('{"data":[{"accountId":7152762000000002002,"primaryEmailAddress":"me@z.eu","displayName":"Me Z","isDefaultAccount":true}]}')
     const base = '/accounts/7152762000000002002'
     if (path === `${base}/folders`) return ok('{"data":[{"folderId":"10","folderType":"Sent"},{"folderId":"11","folderType":"Inbox"}]}')
+    if (path.startsWith(`${base}/messages/view?threadId=1796371255378014300&`))
+      return ok('{"data":[{"messageId":1796371255378014300,"folderId":11,"threadId":1796371255378014300,"receivedTime":"3000","fromAddress":"ann@a.com","subject":"Plan"},{"messageId":1796371255378014299,"folderId":10,"threadId":1796371255378014300,"receivedTime":"2000","fromAddress":"me@z.eu","toAddress":"ann@a.com","subject":"Plan"},{"messageId":1796371255378019999,"folderId":11,"threadId":555,"receivedTime":"2500","fromAddress":"x@y.z","subject":"Other"}]}')
     if (path.startsWith(`${base}/messages/view?folderId=10&start=1`)) return ok('{"data":[{"messageId":"1796371255378014999","folderId":"10","status":"1","receivedTime":"4000","fromAddress":"me@z.eu","toAddress":"&quot;Bob&quot;&lt;bob@b.io&gt;","subject":"Sent"}]}')
     if (path.startsWith(`${base}/messages/view?folderId=11&status=unread`)) return ok(list)
     if (path.startsWith(`${base}/messages/view?folderId=11&start=1`)) return ok(list)
@@ -156,6 +158,10 @@ test('a Zoho mailbox: sign-in in another region, inbox, open, archive, reply, dr
   assert.ok(doe.people.some((p) => p.email === 'ann@a.com' && p.name === 'Doe, Ann'))
   const sentBox = await worker.request('sent.load', {})
   assert.deepEqual(sentBox.boxes[0].mails.map((m) => [m.id, m.to?.map((p) => p.email)]), [['10_1796371255378014999', ['bob@b.io']]])
+  // Its conversation: this thread's rows only, oldest first (a row of another thread is left out).
+  const conv = await worker.request('mail.thread', ref)
+  assert.deepEqual(conv.mails.map((m) => m.id), ['10_1796371255378014299', '11_1796371255378014300'])
+  assert.ok(api.calls.some((c) => c.url.includes('threadId=1796371255378014300&') && c.url.includes('includesent=true')))
   // Every mail call carried Zoho's own token word.
   assert.ok(api.calls.filter((c) => c.url.startsWith('https://mail.zoho.eu/')).every((c) => c.auth.startsWith('Zoho-oauthtoken ')))
 })
