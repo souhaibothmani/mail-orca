@@ -55,17 +55,34 @@ const PIC = (() => {
 })()
 const handlers = {}
 window.__sent = []
+/** keep-check: a worker event, as Orca posts it to the panel. */
+window.__emit = (e, payload) => (handlers[e] || []).forEach((fn) => fn(payload))
 const answers = {
   'accounts.list': () => state,
   'inbox.load': (r) => (r && r.since === data.loadedAt ? { boxes: [], loadedAt: data.loadedAt, unchanged: true } : data),
   'inbox.more': () => data,
   'mail.prefetch': () => ({ ok: true }),
   'mail.bodyPiece': () => ({ piece: null }),
-  'mail.open': (r) => ({ mail: full([...data.boxes, ...answers['sent.load']().boxes].flatMap((b) => b.mails).find((x) => x.id === r.id)) }),
+  'mail.open': (r) => {
+    const row = [...data.boxes, ...answers['sent.load']().boxes].flatMap((b) => b.mails).find((x) => x.id === r.id)
+    // keep-check: a mail the server does not answer for now (not gone).
+    if (r.id === 'slow') throw Object.assign(new Error('The mail server did not answer. Try again.'), { code: 'unavailable' })
+    // As the worker: a mail deleted meanwhile is a conflict.
+    if (!row) throw Object.assign(new Error('This mail is no longer there.'), { code: 'conflict' })
+    return { mail: full(row) }
+  },
   'mail.archive': () => ({ ok: true }),
   'mail.setRead': () => ({ ok: true }),
   'mail.replyTo': (r) => ({ to: 'Nora Vale <nora@acme.test>', cc: '', subject: 'Re: Q1 plan: numbers for Thursday' }),
-  'mail.send': (p) => { window.__sent.push(p); return { ok: true } },
+  'mail.send': (p) => {
+    window.__sent.push(p)
+    // keep-check: 'hold' never answers (the worker still sending), 'pending' answers as after 20 s,
+    // 'unclear' fails as when the connection broke after the mail left.
+    const mode = sessionStorage.getItem('mock.send')
+    if (mode === 'hold') return new Promise(() => {})
+    if (mode === 'unclear') throw Object.assign(new Error('Maybe sent: The connection broke. Check Sent before you send it again.'), { code: 'unavailable' })
+    return mode === 'pending' ? { ok: true, pending: true, sendId: 'send-1' } : { ok: true }
+  },
   'app.save': (p) => {
     window.__appSaved = p
     if (!p.id) state.apps.push({ id: `${p.provider}-new`, provider: p.provider, label: p.label, clientId: p.clientId, hasSecret: p.provider === 'outlook' || !!p.clientSecret, ...(p.region ? { region: p.region } : {}) })
@@ -116,6 +133,28 @@ window.orca = {
       return answers[name](input)
     },
     on: (e, fn) => { (handlers[e] ||= []).push(fn); return { dispose() {} } }
+  },
+  // The plugin's storage (panel/keep.js keeps the panel's state there). In the page's
+  // sessionStorage, so it outlives a reload as Orca's outlives a closed panel.
+  storage: {
+    // keep-check: sessionStorage 'mock.keptFails' = how many reads of the panel's kept state fail first.
+    // 'mock.keptDelay' = ms the next read of it waits before it answers (a slow storage), once.
+    get: async (key) => {
+      const delay = Number(sessionStorage.getItem('mock.keptDelay') || 0)
+      if (key === 'panel.kept' && delay > 0) {
+        sessionStorage.removeItem('mock.keptDelay')
+        await new Promise((resolve) => setTimeout(resolve, delay))
+      }
+      const fails = Number(sessionStorage.getItem('mock.keptFails') || 0)
+      if (key === 'panel.kept' && fails > 0) {
+        sessionStorage.setItem('mock.keptFails', String(fails - 1))
+        throw new Error('storage not ready')
+      }
+      const v = sessionStorage.getItem('mock.' + key)
+      return v === null ? null : JSON.parse(v)
+    },
+    set: async (key, value) => { sessionStorage.setItem('mock.' + key, JSON.stringify(value)) },
+    delete: async (key) => { sessionStorage.removeItem('mock.' + key) }
   },
   shell: { openExternal: async (url) => { window.__opened = url; return { opened: true } } },
   files: { saveAs: async (o) => { window.__saved = { name: o.suggestedName, size: o.data.byteLength }; return { saved: true } } }

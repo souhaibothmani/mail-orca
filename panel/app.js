@@ -1,6 +1,7 @@
 // The mail panel: plain DOM in Orca's sandboxed frame. It talks only to the plugin's own worker
 // (`orca.plugin.request` / `orca.plugin.on`), which is the part that calls Gmail and Outlook.
 // Screens: Inbox (all mailboxes, or one) -> Mail -> Compose; Mailboxes for setup and sign-in.
+import { flushKept, keep, kept, keptLoaded, loadKept, onKeptLate } from './keep.js'
 import { openLink } from './links.js'
 import { mailBody } from './mailbody.js'
 import { APPLE_STEPS, APPLE_STEPS_ANY, KINDS, ZOHO_REGIONS, claudePrompt, steps, zohoConsole } from './setup.js'
@@ -92,19 +93,12 @@ function h(tag, props, ...children) {
 
 // ---------- state ----------
 
-function loadView() {
-  try {
-    return localStorage.getItem(VIEW_KEY) || ALL
-  } catch {
-    return ALL
-  }
-}
-
 const S = {
   /** AccountsState from the worker; null until it answers. */
   state: null,
   data: null,
-  view: loadView(),
+  /** Set from what was kept (restoreKept) before the first screen. */
+  view: ALL,
   /** 'inbox' | 'mail' | 'compose' | 'accounts' */
   screen: 'inbox',
   /** The open mail (MailFull) and its body element, built once per mail. */
@@ -152,6 +146,303 @@ const S = {
   sentLoading: false
 }
 
+// ---------- what is kept when Orca closes the panel (keep.js) ----------
+
+/** Where the person was: { screen, folder, mail: { accountId, id, subject, from, date, fromSent } | null } */
+const WHERE_KEY = 'mail.where'
+/**
+ * The open composer, its text only (attachments never): { accountId, to, cc, subject, body,
+ * reply: { id, all, who } | null, from, maybeSent, error, sendingAt, draft }. It goes when the
+ * composer closes: sent, saved, discarded. `sendingAt` while its send waits for the worker's answer.
+ */
+const COMPOSE_KEY = 'mail.compose'
+/** Sends still on their way after the worker answered (S.sends), text only: { [sendId]: { ...compose, draft, at, told } } */
+const SENDS_KEY = 'mail.sends'
+/** A kept send older than this is not waited for any more. */
+const SEND_KEPT_MS = 10 * 60_000
+const TEXT_MAX = 20_000
+const text = (v, max = TEXT_MAX) => (typeof v === 'string' ? v.slice(0, max) : '')
+/** The warning a composer gets when it may have gone out (the worker's own words when it said them). */
+const maybeText = (draft, ...errors) => {
+  const said = errors.find((e) => /^Maybe (sent|saved)/.test(e || ''))
+  return said
+    ? text(said, 1000)
+    : draft
+      ? 'Maybe saved: the panel closed while it was saving. Check Drafts before you save it again.'
+      : 'Maybe sent: the panel closed while it was sending. Check Sent before you send it again.'
+}
+
+function whereNow() {
+  const m = S.mail
+  const mail =
+    m && (S.screen === 'mail' || (S.screen === 'compose' && S.compose?.from === 'mail'))
+      ? {
+          accountId: m.accountId,
+          id: m.id,
+          subject: text(m.subject, 500),
+          from: { name: text(m.from?.name, 200), email: text(m.from?.email, 200) },
+          date: m.date || 0,
+          fromSent: S.mailFromSent
+        }
+      : null
+  return { screen: S.screen, folder: S.folder, mail }
+}
+
+/** A composer's text as kept (attachments never). */
+function composeText(c) {
+  const reply = c.reply ? { id: c.reply.id, all: !!c.reply.all, who: text(c.reply.who, 200) } : null
+  const from = c.from === 'mail' ? 'mail' : 'inbox'
+  return { accountId: c.accountId, to: text(c.to), cc: text(c.cc), subject: text(c.subject), body: text(c.body), reply, from }
+}
+
+function composeNow() {
+  const c = S.compose
+  if (!c) return undefined
+  const kept = composeText(c)
+  // Its send may go out while the panel is closed: back, it must not offer a plain Send.
+  if (c.maybeSent) Object.assign(kept, { maybeSent: true, error: maybeText(!!c.sendingDraft, S.error, c.error) })
+  if (c.sending && c.sendingAt) Object.assign(kept, { sendingAt: c.sendingAt, draft: !!c.sendingDraft })
+  return kept
+}
+
+function sendsNow() {
+  const entries = Object.entries(S.sends).map(([id, c]) => [
+    id,
+    { ...composeText(c), maybeSent: !!c.maybeSent, draft: !!c.draft, at: c.at || 0, told: !!c.told }
+  ])
+  return entries.length ? Object.fromEntries(entries) : undefined
+}
+
+/** What was last handed to keep(), per part: an unchanged part is not written again. */
+let keptJson = {}
+/** No write before the kept state is read back: it would overwrite it. */
+let restored = false
+
+function keepNow() {
+  if (!restored) return
+  for (const [part, value] of [
+    [WHERE_KEY, whereNow()],
+    [COMPOSE_KEY, composeNow()],
+    [SENDS_KEY, sendsNow()]
+  ]) {
+    const json = JSON.stringify(value) ?? ''
+    if (keptJson[part] === json) continue
+    keptJson[part] = json
+    keepPart(part, value)
+  }
+}
+
+/** The stored parts are in and merged with what changed meanwhile: keepPart writes through. Set
+ *  right after loadKept() when they came in by then, else in mergeLate(), never before. */
+let merged = false
+/** Parts changed before that, with their value: written only by mergeLate(), or they would write
+ *  over the stored ones (a composer or the list of sends lost). */
+const held = new Map()
+function keepPart(part, value) {
+  if (merged) keep(part, value)
+  else held.set(part, value)
+}
+
+/** Sends whose answer (mail.sent / mail.failed) came to this frame: a late kept copy does not bring them back. */
+const finishedSends = new Set()
+
+/** The kept sends still worth waiting for, as S.sends entries. */
+function keptSends() {
+  const out = {}
+  const sends = kept(SENDS_KEY)
+  if (sends && typeof sends === 'object')
+    for (const [id, s] of Object.entries(sends))
+      if (s && typeof s.accountId === 'string' && !finishedSends.has(id) && Date.now() - (s.at || 0) < SEND_KEPT_MS)
+        out[id] = { ...composeBack(s, false), maybeSent: !!s.maybeSent, draft: !!s.draft, at: s.at, told: !!s.told }
+  return out
+}
+
+/** The screen as it was when the panel closed; settleRestored checks it once the mailboxes are known. */
+let restoredMail = null
+let restoredCompose = null
+/** settleRestored ran for the last restoreKept: once per restore. */
+let settled = false
+/** start() is past loadState: a late restore settles at once. */
+let started = false
+function restoreKept() {
+  settled = false
+  restoredMail = null
+  restoredCompose = null
+  const view = kept(VIEW_KEY)
+  if (typeof view === 'string' && view) S.view = view
+  // After loadState (a late restore): a kept mailbox that is gone is not the view.
+  if (S.state) S.view = validView(S.view, accounts())
+  const w = kept(WHERE_KEY) ?? {}
+  const c = kept(COMPOSE_KEY)
+  const m = w.mail && typeof w.mail.accountId === 'string' && typeof w.mail.id === 'string' ? w.mail : null
+  if (w.folder === 'sent') S.folder = 'sent'
+  if (w.screen === 'accounts') S.screen = 'accounts'
+  else if (w.screen === 'compose' && c && typeof c.accountId === 'string') {
+    S.compose = composeBack(c, !!m)
+    // Closed while its send waited for an answer, or after an unclear one: it may be out.
+    if (c.sendingAt || c.maybeSent) Object.assign(S.compose, { maybeSent: true, error: c.sendingAt ? maybeText(!!c.draft) : maybeText(false, c.error) })
+    restoredCompose = S.compose
+    S.screen = 'compose'
+  } else if (w.screen === 'mail' && m) S.screen = 'mail'
+  // Sends still on their way: their mail.failed brings the composer back, if it comes to this frame.
+  const sends = keptSends()
+  Object.assign(S.sends, sends)
+  // The mail itself comes from the worker; meanwhile its subject and sender, as on its row.
+  if (m && (S.screen === 'mail' || S.compose?.from === 'mail')) {
+    S.mail = {
+      accountId: m.accountId,
+      id: m.id,
+      threadId: m.id,
+      from: { name: text(m.from?.name), email: text(m.from?.email) },
+      subject: text(m.subject),
+      snippet: '',
+      date: typeof m.date === 'number' ? m.date : 0,
+      unread: false,
+      attachments: false,
+      to: [],
+      cc: [],
+      replyTo: [],
+      html: null,
+      text: null,
+      files: []
+    }
+    S.mailFromSent = !!m.fromSent
+    S.mailLoading = true
+    restoredMail = S.mail
+  }
+  keptJson = { [WHERE_KEY]: JSON.stringify(whereNow()), [COMPOSE_KEY]: JSON.stringify(composeNow()) ?? '', [SENDS_KEY]: JSON.stringify(sendsNow()) ?? '' }
+  restored = true
+  // Expired sends leave the storage too.
+  const read = kept(SENDS_KEY)
+  if (read && typeof read === 'object' && Object.keys(read).some((id) => !sends[id])) keepPart(SENDS_KEY, sendsNow())
+}
+
+/**
+ * The stored parts came in after the first screen was drawn without them (keep.js onKeptLate: once,
+ * in the task they come in, so no click or key comes between). Nothing done meanwhile: the kept
+ * screen comes back as at a normal start. Else what is on screen wins (the stored view stays unless
+ * it was changed here), the kept sends are added and said, and a kept composer that is not shown is
+ * said too: it is replaced.
+ */
+function mergeLate() {
+  // Before the first restoreKept (the parts came in during start): that one reads them, as usual.
+  if (!restored) return
+  const view = held.get(VIEW_KEY)
+  const moved =
+    held.has(WHERE_KEY) || held.has(COMPOSE_KEY) || held.has(SENDS_KEY) || S.screen !== 'inbox' || !!S.compose || !!S.mail || Object.keys(S.sends).length > 0
+  if (!moved) {
+    merged = true
+    restoreKept()
+    // A view chosen here wins over the stored one.
+    if (view !== undefined) {
+      S.view = view
+      keep(VIEW_KEY, view)
+    }
+    held.clear()
+    render()
+    // At once only when start() is past loadState; else start() runs it, once.
+    if (started) void settleRestored()
+    return
+  }
+  if (view === undefined) {
+    const stored = kept(VIEW_KEY)
+    if (typeof stored === 'string' && stored) S.view = stored
+    if (S.state) S.view = validView(S.view, accounts())
+  }
+  const said = []
+  const sends = keptSends()
+  for (const id of Object.keys(sends)) if (S.sends[id]) delete sends[id]
+  Object.assign(S.sends, sends)
+  const waiting = tellWaiting(Object.values(sends))
+  if (waiting) said.push(waiting)
+  const c = kept(COMPOSE_KEY)
+  const now = composeNow()
+  if (c && typeof c.accountId === 'string' && JSON.stringify(c) !== JSON.stringify(now))
+    said.push(
+      c.sendingAt || c.maybeSent
+        ? c.draft
+          ? 'A draft may have been saved before: check Drafts'
+          : 'A mail may have been sent before: check Sent'
+        : 'A draft kept from before could not be read in time: it was replaced'
+    )
+  merged = true
+  // What is on screen now, all of it: a stored part left as it was would not match the screen.
+  held.set(WHERE_KEY, whereNow())
+  held.set(COMPOSE_KEY, now)
+  held.set(SENDS_KEY, sendsNow())
+  for (const [part, value] of held) {
+    if (part !== VIEW_KEY) keptJson[part] = JSON.stringify(value) ?? ''
+    keep(part, value)
+  }
+  held.clear()
+  if (said.length) notify(said.join('. '))
+  else render()
+}
+onKeptLate(mergeLate)
+
+/** Sends kept by a closed panel and not said yet: said once (the worker's answer went to that panel). */
+function tellWaiting(sends) {
+  const waiting = sends.filter((s) => !s.told)
+  if (!waiting.length) return null
+  for (const s of waiting) s.told = true
+  return waiting.every((s) => s.draft)
+    ? 'A draft was still saving when the panel closed: check Drafts'
+    : 'A mail was still sending when the panel closed: check Sent'
+}
+
+/** A kept composer's text as a composer; a reply goes back to its mail only when that is kept too. */
+function composeBack(c, withMail) {
+  const reply = c.reply && typeof c.reply.id === 'string' ? { id: c.reply.id, all: !!c.reply.all, who: text(c.reply.who) } : null
+  const from = c.from === 'mail' && withMail ? 'mail' : 'inbox'
+  return { accountId: c.accountId, to: text(c.to), cc: text(c.cc), subject: text(c.subject), body: text(c.body), reply, from, sending: false }
+}
+
+/**
+ * The kept mail opens for real; one gone (or its mailbox gone) leaves the home screen, no error.
+ * Runs after loadState and the start of load: an error set here stays (their runs clear it).
+ */
+async function settleRestored() {
+  if (settled) return
+  settled = true
+  const c = restoredCompose
+  // Its mailbox removed: the text stays, as a new mail from another mailbox (none left: home).
+  if (c && S.compose === c && S.state && !accountOf(c.accountId)) {
+    if (accounts().length) {
+      Object.assign(c, { accountId: accounts()[0].id, reply: null, from: 'inbox' })
+      notify(`Mailbox gone: this draft now sends from ${accounts()[0].email}`)
+    } else {
+      S.compose = null
+      S.screen = 'inbox'
+    }
+    render()
+  }
+  // Its warning after loadState's, not instead of it.
+  if (c && S.compose === c && c.error) S.error = S.error ? `${S.error} ${c.error}` : c.error
+  // Sends the closed panel was still waiting for: said once.
+  const waiting = tellWaiting(Object.values(S.sends))
+  if (waiting) notify(waiting)
+  const m = restoredMail
+  if (!m || S.mail !== m) return
+  const gone = S.state && !accountOf(m.accountId)
+  const before = S.error
+  const answer = gone ? undefined : await run(() => openRequest({ accountId: m.accountId, id: m.id, unread: false }), true)
+  if (S.mail !== m) return
+  S.mailLoading = false
+  if (answer) {
+    S.mail = S.mailFromSent ? { ...answer.mail, unread: false } : answer.mail
+    S.bodyEl = buildBody(answer.mail)
+    keepBody(answer.mail, S.bodyEl)
+  } else if (gone || lastCode === 'conflict') {
+    // Gone: the home screen, without the mail's own error (an earlier one stays).
+    S.error = before
+    S.mail = null
+    if (S.compose?.from === 'mail') S.compose.from = 'inbox'
+    if (S.screen === 'mail') S.screen = 'inbox'
+  }
+  // Any other failure: the mail stays with its error, as openMail does.
+  render()
+}
+
 const accounts = () => S.state?.accounts ?? []
 const accountOf = (id) => accounts().find((a) => a.id === id)
 const busy = () => S.pending > 0
@@ -165,9 +456,7 @@ function setView(view) {
     S.search.failed = []
     setTimeout(() => searchFor(S.search?.q ?? ''), 0)
   }
-  try {
-    localStorage.setItem(VIEW_KEY, view)
-  } catch {}
+  keepPart(VIEW_KEY, view)
   render()
 }
 
@@ -486,6 +775,12 @@ async function send(draft) {
   const c = S.compose
   if (!c || c.sending) return
   c.sending = true
+  // The panel may close before the answer while the worker still sends: the kept composer says so
+  // at once, so it does not come back with a plain Send.
+  c.sendingAt = Date.now()
+  c.sendingDraft = draft
+  keepNow()
+  void flushKept()
   // A new try: "Send anyway" only stays if this one is unclear again.
   const wasMaybe = c.maybeSent
   c.maybeSent = false
@@ -502,7 +797,7 @@ async function send(draft) {
     const back = c.from === 'mail' && S.mail ? 'mail' : 'inbox'
     // Still on its way: the composer is kept aside and comes back if it fails (mail.failed).
     // Kept with the doubt it had before this try: a later clear failure must not drop it.
-    if (ok.pending && ok.sendId) S.sends[ok.sendId] = { ...c, sending: false, maybeSent: wasMaybe }
+    if (ok.pending && ok.sendId) S.sends[ok.sendId] = { ...c, sending: false, maybeSent: wasMaybe, draft, at: Date.now() }
     S.compose = null
     go(back)
     openReturned()
@@ -541,6 +836,7 @@ async function removeAccount(id) {
   S.state = answer
   S.removeArmed = null
   S.view = validView(S.view, answer.accounts)
+  keepPart(VIEW_KEY, S.view)
   if (S.data) S.data = { ...S.data, boxes: S.data.boxes.filter((b) => b.accountId !== id) }
   render()
 }
@@ -1092,7 +1388,7 @@ function searchList() {
     : `${rows.length} found${sr.failed.length ? ` · not searched: ${sr.failed.join(', ')}` : ''}`
   return [
     h('div', { class: 'search-status' }, status),
-    rows.length ? rows.map(mailRow) : sr.loading ? null : h('div', { class: 'empty' }, 'Nothing found.')
+    rows.length ? rows.map((m) => mailRow(m)) : sr.loading ? null : h('div', { class: 'empty' }, 'Nothing found.')
   ]
 }
 
@@ -1146,7 +1442,7 @@ function inboxScreen() {
       ? [h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' })]
       : mails.length === 0
         ? h('div', { class: 'empty' }, 'Inbox zero. Nothing here.')
-        : mails.map(mailRow),
+        : mails.map((m) => mailRow(m)),
     S.data && more
       ? h(
           'button',
@@ -1374,6 +1670,7 @@ function field(label, key, value, onvalue, opts = {}) {
     autocomplete: suggests ? 'off' : null,
     oninput: (e) => {
       onvalue(e.target.value)
+      keepNow()
       if (opts.area) autoGrow(e.target)
       if (suggests) askSuggestions(key, e.target)
     },
@@ -2183,6 +2480,7 @@ function render() {
   if (body && same) body.scrollTop = scroll
   else if (body && S.screen === 'inbox') body.scrollTop = inboxScroll[S.view] ?? 0
   lastScreen = where
+  keepNow()
   autoFiles()
   if (key && document.activeElement !== active) {
     const again = root.querySelector(`[data-k="${CSS.escape(key)}"]`)
@@ -2233,7 +2531,10 @@ orca.plugin.on('mail.failed', ({ action, error, sendId, maybeSent, outgoing }) =
   if (action === 'send') {
     // That very mail comes back, marked when it may have gone out anyway (then: "Send anyway").
     const kept = (sendId && S.sends[sendId]) || (outgoing ? { ...outgoing, reply: null, from: 'inbox', sending: false } : null)
-    if (sendId) delete S.sends[sendId]
+    if (sendId) {
+      delete S.sends[sendId]
+      finishedSends.add(sendId)
+    }
     const draft = !!(outgoing?.draft ?? kept?.draft)
     S.error = maybeSent
       ? draft
@@ -2257,6 +2558,7 @@ orca.plugin.on('mail.failed', ({ action, error, sendId, maybeSent, outgoing }) =
 })
 orca.plugin.on('mail.sent', ({ draft, sendId }) => {
   delete S.sends[sendId]
+  if (sendId) finishedSends.add(sendId)
   notify(draft ? 'Draft saved in Drafts' : 'Sent')
   if (!draft) sentChanged()
 })
@@ -2340,8 +2642,18 @@ function poll() {
 setInterval(poll, 60_000)
 document.addEventListener('visibilitychange', poll)
 
-render()
-void loadState().then(() => {
+/** The kept state first, so the first screen is the one the person left (not the inbox, then a jump). */
+async function start() {
+  await loadKept()
+  // Late (slow or failing storage): mergeLate() sets it when the stored parts come in.
+  if (keptLoaded()) merged = true
+  restoreKept()
+  render()
+  await loadState()
   if (accounts().length) void load()
+  // After load has started: its run clears the error, and a kept composer's warning must stay.
+  started = true
+  void settleRestored()
   takePending()
-})
+}
+void start()

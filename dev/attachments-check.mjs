@@ -10,7 +10,7 @@ const errors = []
 const fail = (m) => { console.log('FAIL', m); process.exitCode = 1 }
 p.on('pageerror', (e) => errors.push(String(e)))
 const U = 'http://127.0.0.1:8768/dev/harness.html'
-await p.goto(U); await p.evaluate(() => localStorage.clear()); await p.goto(U)
+await p.goto(U); await p.evaluate(() => sessionStorage.clear()); await p.goto(U)
 await p.click('text=Q1 plan')
 await p.waitForSelector('.tile-open img')
 const w = await p.locator('.tile-open img').evaluate((i) => new Promise((r) => (i.complete ? r(i.naturalWidth) : (i.onload = () => r(i.naturalWidth)))))
