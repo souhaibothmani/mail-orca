@@ -130,6 +130,22 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
           { name: 'Cc', value: 'Ruben Van Dam <ruben@boi.test>' },
           { name: 'Message-ID', value: `<${m.id}@a.com>` }
         ]
+        // g0 (the start of g1's conversation) has a contract, and the same logo as g1 (a forward).
+        if (one[3] === 'full' && m.id === 'g0')
+          return json({
+            id: m.id,
+            threadId: m.threadId,
+            labelIds: m.labelIds,
+            payload: {
+              mimeType: 'multipart/mixed',
+              headers,
+              parts: [
+                { mimeType: 'text/plain', body: { data: toBase64Url(`Body of ${m.id}`) } },
+                { mimeType: 'application/pdf', filename: 'contract.pdf', body: { attachmentId: 'att-pdf', size: 3 } },
+                { mimeType: 'image/jpeg', filename: 'logo.jpg', body: { attachmentId: 'att-logo0', size: 4 } }
+              ]
+            }
+          })
         if (one[3] === 'full' && m.id === 'g1')
           return json({
             id: m.id,
@@ -158,6 +174,7 @@ function fakeMail(options: { gmailRevoked?: boolean } = {}) {
           payload: { mimeType: 'text/plain', headers, body: { data: toBase64Url(bodies.get(m.id) ?? `Body of ${m.id}`) } }
         })
       }
+      if (path === '/messages/g0/attachments/att-pdf') return json({ data: 'JVBE' }) // "%PD"
       if (path === '/messages/g1/attachments/att-logo') return json({ data: '_9j_4A' }) // ff d8 ff e0: a JPEG start, base64url as Gmail sends it
       const mod = /^\/messages\/([^/]+)\/modify$/.exec(path)
       if (mod) {
@@ -921,16 +938,26 @@ test('attachments: a file comes in pieces; a picture is told by its bytes; a wro
 
 test('copy mail: the text with people, date and file names, and the files where files are copied', async () => {
   const { api, worker } = await ready()
-  const copies: { text: string; files: { name: string; data: Uint8Array }[]; dir: string }[] = []
-  main.useClipboard({ files: true, copy: async (text, files, dir) => (copies.push({ text, files, dir }), { files: files.length > 0 }) })
+  const copies: { text: string; files: { name: string; data: Uint8Array }[]; dir: string; textFile?: string }[] = []
+  main.useClipboard({ files: true, copy: async (text, files, dir, options) => (copies.push({ text, files, dir, textFile: options?.textFile }), { files: files.length > 0 }) })
   try {
     const g = { accountId: 'gmail:me@gmail.com', id: 'g1' }
-    assert.deepEqual(await worker.request('mail.copy', g), { files: 1, skipped: 0, textOnly: false })
+    // The whole conversation's files: g0's contract, and the logo once (g0 has the same one).
+    assert.deepEqual(await worker.request('mail.copy', g), { files: 2, skipped: 0, textOnly: false })
     // g1 is the second message of its conversation: the whole of it is copied, g1 last.
     assert.match(copies[0].text, /^Conversation: Plan \(2 messages\)\n[\s\S]*\n\nSubject: Plan\nFrom: Ann <ann@a\.com>\nTo: Me G <me@gmail\.com>\nCc: Ruben Van Dam <ruben@boi\.test>\nDate: [^\n]*\nAttachments: logo\.jpg\n\nBody of g1\n$/)
-    assert.equal(copies[0].files[0].name, 'logo.jpg')
-    assert.deepEqual([...copies[0].files[0].data], [0xff, 0xd8, 0xff, 0xe0])
+    assert.match(copies[0].text, /Attachments: contract\.pdf, logo\.jpg\n\nBody of g0/)
+    // In the conversation's order; the logo from the newest message that has it (g1).
+    assert.deepEqual(copies[0].files.map((f) => f.name), ['contract.pdf', 'logo.jpg'])
+    assert.deepEqual([...copies[0].files[1].data], [0xff, 0xd8, 0xff, 0xe0])
     assert.match(copies[0].dir, /mail-orca-copies$/)
+    // With files, the text goes along as a file named after the subject (pasted in Orca it comes as files).
+    assert.equal(copies[0].textFile, 'Plan.txt')
+    // "Copy text": the text alone, no files.
+    assert.deepEqual(await worker.request('mail.copy', { ...g, textOnly: true }), { files: 0, skipped: 0, textOnly: false })
+    assert.deepEqual([copies.at(-1)?.files.length, copies.at(-1)?.textFile], [0, undefined])
+    assert.match(copies.at(-1)?.text ?? '', /^Conversation: Plan/)
+    copies.splice(1)
     // Outlook: the HTML body made text; its inline logo is not a file; the mail stays unread.
     const o = { accountId: 'outlook:me@outlook.com', id: 'o1' }
     assert.deepEqual(await worker.request('mail.copy', o), { files: 1, skipped: 0, textOnly: false })
@@ -1543,4 +1570,58 @@ test('Outlook conversation: by conversationId, oldest first, without drafts, Jun
   assert.deepEqual(t.mails.map((m) => m.id), ['o1'])
   assert.ok(api.calls.some((c) => c.url.includes("$filter=conversationId eq '") && c.url.includes('isDraft')))
   await worker.deactivate()
+})
+
+test('Apple Mail copy: the files of an older message in the conversation, its source read once for all of them', async () => {
+  const { SCRIPTS } = await import('./applemail')
+  const name = (script: string) => Object.entries(SCRIPTS).find(([, s]) => s === script)?.[0]
+  const runs: { script: string; input: Record<string, unknown> }[] = []
+  const source = (subject: string, files: string[]) =>
+    [
+      'From: Ann <ann@a.com>',
+      'To: Me <me@outlook.com>',
+      `Subject: ${subject}`,
+      'Content-Type: multipart/mixed; boundary="b"',
+      '',
+      '--b',
+      'Content-Type: text/plain',
+      '',
+      `Body of ${subject}`,
+      ...files.flatMap((f) => ['--b', `Content-Type: application/pdf; name="${f}"`, `Content-Disposition: attachment; filename="${f}"`, 'Content-Transfer-Encoding: base64', '', 'JVBERg==']),
+      '--b--'
+    ].join('\r\n')
+  main.useAppleMailRunner(async (script, input) => {
+    const i = input as Record<string, unknown>
+    runs.push({ script: name(script) ?? '?', input: i })
+    switch (name(script)) {
+      case 'accounts':
+        return [{ name: 'Outlook', emails: ['me@outlook.com'], enabled: true }]
+      case 'list':
+        return { mails: [], next: null, unread: 0 }
+      case 'thread':
+        return [
+          { id: '1', at: 1000, read: true, subject: 'Offer', sender: 'Ann <ann@a.com>', snippet: null, to: [] },
+          { id: '2', at: 2000, read: true, subject: 'Re: Offer', sender: 'Ann <ann@a.com>', snippet: null, to: [] }
+        ]
+      case 'get':
+        return i.id === '1' ? { source: source('Offer', ['a.pdf', 'b.pdf']), read: true, at: 1000 } : { source: source('Re: Offer', []), read: true, at: 2000 }
+      default:
+        return true
+    }
+  })
+  const copies: { files: string[]; textFile?: string }[] = []
+  main.useClipboard({ files: true, copy: async (_text, files, _dir, options) => (copies.push({ files: files.map((f) => f.name), textFile: options?.textFile }), { files: true }) })
+  try {
+    const worker = await mountWorker(main, { host: mockHost() })
+    await worker.request('applemail.add', { name: 'Outlook', email: 'me@outlook.com' })
+    const r = await worker.request('mail.copy', { accountId: 'applemail:me@outlook.com', id: '2' })
+    assert.deepEqual(r, { files: 2, skipped: 0, textOnly: false })
+    assert.deepEqual(copies[0], { files: ['a.pdf', 'b.pdf'], textFile: 'Offer.txt' })
+    // Message 1: once for the conversation's text, once for its two files (not once per file).
+    assert.ok(runs.filter((x) => x.script === 'get' && x.input.id === '1').length <= 2)
+    await worker.deactivate()
+  } finally {
+    main.useAppleMailRunner(null)
+    main.useClipboard(null)
+  }
 })

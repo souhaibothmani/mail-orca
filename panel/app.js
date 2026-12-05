@@ -54,6 +54,7 @@ const ICONS = {
   clip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  copyText: '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12v-1h6v1"/><path d="M11 17h2"/><path d="M12 11v6"/>',
   bell: '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
   bellOff:
     '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/>'
@@ -1070,13 +1071,19 @@ function pickKind(kind) {
  * button turns while it works; other buttons stay usable. Orca's longest wait: 120 s.
  */
 const copying = new Set()
-async function copyMail(m) {
+async function copyMail(m, textOnly = false) {
   const k = mailKey(m)
   if (copying.has(k)) return
   copying.add(k)
   render()
   try {
-    const r = await orca.plugin.request('mail.copy', { accountId: m.accountId, id: m.id }, { timeoutMs: 120_000 })
+    const r = await orca.plugin.request('mail.copy', textOnly ? { accountId: m.accountId, id: m.id, textOnly: true } : { accountId: m.accountId, id: m.id }, { timeoutMs: 120_000 })
+    if (textOnly) {
+      notify('Text copied')
+      return
+    }
+    // With files the clipboard holds files (the text as a .txt among them): pasted in Orca, Finder or
+    // a chat they all come; a text field gets their names ("Copy text" is for that).
     const files = r.files === 1 ? '1 file' : `${r.files} files`
     const skipped = r.skipped ? ` (${r.skipped} too big or slow: names only)` : ''
     notify(r.textOnly ? (onMac ? 'Copied (text only: the files could not be copied)' : 'Copied (text only: files are copied on macOS)') : r.files ? `Copied with ${files}${skipped}` : `Copied${skipped}`)
@@ -1105,6 +1112,10 @@ const copyButton = (m, where) => {
     ? iconButton('refresh', 'Copying…', () => undefined, { spin: true, busy: true, key })
     : iconButton('copy', 'Copy mail', () => copyMail(m), { key })
 }
+
+/** "Copy text": the conversation as text only, for a text field. */
+const copyTextButton = (m) =>
+  copying.has(mailKey(m)) ? null : iconButton('copyText', 'Copy text only', () => copyMail(m, true), { key: `copytext-${m.accountId}-${m.id}` })
 
 /** Copies through the frame's clipboard, else through the worker (the frame may not have one). */
 async function copyText(text, done) {
@@ -1653,6 +1664,7 @@ function mailScreen() {
     h('button', { class: 'btn', disabled: S.mailLoading || busy(), onclick: () => reply(false) }, icon('reply'), 'Reply'),
     h('button', { class: 'btn', disabled: S.mailLoading || busy(), onclick: () => reply(true) }, icon('replyAll'), 'Reply all'),
     h('div', { class: 'spacer' }),
+    copyTextButton(m),
     copyButton(m, 'bar'),
     S.mailFromSent
       ? null
@@ -2342,7 +2354,12 @@ let lastScreen = ''
 
 /** Pictures up to this size show by themselves, as in Gmail; bigger files load on a click. */
 const AUTO_FILE_BYTES = 8 * 1024 * 1024
-const FILE_MAX = 15 * 1024 * 1024
+const FILE_MAX = 100 * 1024 * 1024
+/** Orca's save dialog takes at most 64 MiB: bigger files go by Copy mail (pasted in Finder). */
+const SAVE_MAX = 64 * 1024 * 1024
+const TOO_BIG_TO_SAVE = onMac ? 'Orca saves files up to 64 MB. Use Copy mail, then paste in Finder.' : 'Orca saves files up to 64 MB. Open it in your mail app.'
+/** Over the save limit for sure: Outlook's size counts the attachment object (up to 1.4× the file). */
+const tooBigToSave = (m, f) => f.size > (m.accountId.startsWith('outlook:') ? SAVE_MAX * 1.4 : SAVE_MAX)
 const PICTURE = /\.(png|jpe?g|gif|webp|bmp|avif)$/i
 /** Files of open mails: `${accountId}/${mailId}/${index}` -> { state, url, b64, image, name, type, error, mail }. */
 const fileState = new Map()
@@ -2499,6 +2516,7 @@ async function saveFile(m, f, i) {
   if (was !== 'ready' && Date.now() - started > 3000)
     return (S.error = 'Downloaded. Click Save again to choose where to keep it.'), render()
   const b64 = e.b64 ?? (e.url ? e.url.slice(e.url.indexOf(',') + 1) : '')
+  if (b64.length * 0.75 > SAVE_MAX) return (S.error = TOO_BIG_TO_SAVE), render()
   try {
     await orca.files?.saveAs({ suggestedName: baseName(e.name || f.name), mimeType: e.type || undefined, data: bytesOf(b64).buffer })
     // Saved: the bytes of a file that is not a picture are let go (a new click downloads again).
@@ -2547,8 +2565,9 @@ function attachment(m, f, i) {
       class: `file-card${e?.state === 'error' ? ' failed' : ''}`,
       key: `file-${m.id}-${i}`,
       'data-auto': auto ? fileKey(m, i) : null,
-      title: f.size > FILE_MAX ? `${f.name}: too big to open here (over 15 MB)` : `Save ${f.name}`,
-      disabled: f.size > FILE_MAX || e?.state === 'loading',
+      title: tooBigToSave(m, f) && !picture ? `${f.name}: ${TOO_BIG_TO_SAVE}` : picture && e?.state !== 'ready' ? `Open ${f.name}` : `Save ${f.name}`,
+      // A picture still opens up to FILE_MAX; only saving stops at Orca's 64 MiB (saveFile says so).
+      disabled: (!picture && tooBigToSave(m, f)) || e?.state === 'loading',
       // A picture not loaded yet loads; anything else (also a "picture" that is not one) saves.
       onclick: () => void (picture && e?.state !== 'ready' ? loadFile(m, i) : saveFile(m, f, i))
     },

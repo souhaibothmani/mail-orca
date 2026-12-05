@@ -766,8 +766,8 @@ export function zoho(accountId: string, zohoAccountId: string, region: string, m
  * settle), as Orca ends a panel request after 30 s.
  */
 export const CALL_MS = 12_000
-/** A whole attached file (up to 15 MB) may take longer than one usual call. */
-export const FILE_CALL_MS = 25_000
+/** A whole attached file (up to 100 MB) may take longer than one usual call. */
+export const FILE_CALL_MS = 120_000
 
 /**
  * A send waits longer: cut short, it may still have gone out, and the person would send it twice.

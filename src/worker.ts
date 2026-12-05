@@ -18,7 +18,6 @@ import type { MailApi } from './providers'
 import { clearCopies, copyToClipboard } from './clip'
 import type { ClipFile } from './clip'
 import { COPY_MAX_BYTES, COPY_MAX_FILES, fitName, pickFiles, threadText } from './copy'
-import type { ThreadPart } from './copy'
 import type {
   Account,
   AccountsState,
@@ -133,7 +132,7 @@ async function useKeychain(orca: OrcaWorkerApi): Promise<boolean | null> {
  * The clipboard: clip.ts (text, and files on macOS). Tests swap it for a fake, and say whether the
  * fake takes files (`files`), so no osascript runs.
  */
-type Copier = (text: string, files: ClipFile[], dir: string) => Promise<{ files: boolean }>
+type Copier = (text: string, files: ClipFile[], dir: string, options?: { textFile?: string }) => Promise<{ files: boolean }>
 let copier: Copier = copyToClipboard
 let copiesFiles = () => process.platform === 'darwin'
 export function useClipboard(fake: { copy: Copier; files: boolean } | null): void {
@@ -1471,16 +1470,24 @@ export default function activate(orca: OrcaWorkerApi): void {
    * Attached files, downloaded once on the first ask and kept for a few mails: the panel then takes
    * them in pieces (one answer each), to show a picture or save a file.
    */
-  const FILE_MAX_BYTES = 15 * 1024 * 1024
+  const FILE_MAX_BYTES = 100 * 1024 * 1024
   type FileJob = { name: string; type: string; base64: string; image: string | null; size: number } | null
   const fileJobs = new Map<string, Promise<FileJob>>()
   /** Characters of base64 held per finished job; unfinished jobs are never pushed out. */
   const fileChars = new Map<string, number>()
   const FILE_CACHE_CHARS = 25 * 1024 * 1024
+  /** When the panel last read a piece of each file: a file being read stays, however big. */
+  const fileRead = new Map<string, number>()
+  const FILE_READING_MS = 30_000
   const trimFiles = () => {
     let total = [...fileChars.values()].reduce((a, b) => a + b, 0)
+    // The newest stays, however big (up to 100 MB): the panel still takes it in pieces.
+    const newest = [...fileChars.keys()].pop()
     for (const [k, n] of fileChars) {
+      if (k === newest) break
       if (total <= FILE_CACHE_CHARS && fileJobs.size <= 8) break
+      if (Date.now() - (fileRead.get(k) ?? 0) < FILE_READING_MS) continue
+      fileRead.delete(k)
       fileJobs.delete(k)
       fileChars.delete(k)
       total -= n
@@ -1488,13 +1495,17 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** The download of one attached file: the one already on its way or done, else a new one. */
-  function fileJob(account: Account, id: string, index: number): Promise<FileJob> {
+  /**
+   * `cap`: the largest file taken (the panel's FILE_MAX_BYTES; Copy mail takes bigger ones).
+   * `raw`: the mail's source when the caller holds it (Apple Mail, Zoho), so it is not read again.
+   */
+  function fileJob(account: Account, id: string, index: number, cap = FILE_MAX_BYTES, raw?: unknown): Promise<FileJob> {
     const accountId = account.id
-    const key = `${accountId}\n${id}\n${index}`
+    const key = `${accountId}\n${id}\n${index}${cap === FILE_MAX_BYTES ? '' : `\n${cap}`}`
     let job = fileJobs.get(key)
     if (!job) {
       job = apiFor(account)
-        .attachment(id, index, FILE_MAX_BYTES, rawOf(accountId, id))
+        .attachment(id, index, cap, raw ?? rawOf(accountId, id))
         .then((f): FileJob => {
           if (!f) return null
           // A picture is shown only when its bytes say so (never SVG or HTML).
@@ -1528,7 +1539,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('mail.filePiece', async ({ accountId, id, index, piece }) => {
-    const f = await (fileJobs.get(`${accountId}\n${id}\n${index}`) ?? Promise.resolve(null)).catch(() => null)
+    const k = `${accountId}\n${id}\n${index}`
+    fileRead.set(k, Date.now())
+    const f = await (fileJobs.get(k) ?? Promise.resolve(null)).catch(() => null)
     if (!f || !Number.isInteger(piece) || piece < 0 || piece * PIECE_CHARS >= f.base64.length) return { data: null }
     return { data: f.base64.slice(piece * PIECE_CHARS, (piece + 1) * PIECE_CHARS) }
   })
@@ -1617,10 +1630,10 @@ export default function activate(orca: OrcaWorkerApi): void {
    * downloaded by COPY_FILES_MS go by name only, so the answer comes within COPY_ANSWER_MS (the
    * panel waits 120 s). Too late, or the panel gone: the clipboard is left alone.
    */
-  orca.panels.handle('mail.copy', async ({ accountId, id }, context) => {
+  orca.panels.handle('mail.copy', async ({ accountId, id, textOnly }, context) => {
     let late = false
     try {
-      return await within(copyMail(accountId, id, Date.now(), () => late || context?.signal?.aborted === true), COPY_ANSWER_MS, () => {
+      return await within(copyMail(accountId, id, Date.now(), () => late || context?.signal?.aborted === true, textOnly === true), COPY_ANSWER_MS, () => {
         late = true
         throw fail('unavailable', 'Copying took too long. Try again in a moment.')
       })
@@ -1631,47 +1644,76 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   /**
-   * The text of "Copy mail": the whole conversation, oldest first, each message with its sender,
-   * recipients, date and own words. Messages not read by COPY_THREAD_MS are named as left out; the
-   * files on the clipboard stay those of the mail that was copied.
+   * The messages of "Copy mail": the whole conversation, oldest first, each one read in full (for
+   * its text and its files). Messages not read by COPY_THREAD_MS are counted in `missing`.
    */
-  async function conversationText(account: Account, mail: MailFull, files: string[], started: number): Promise<string> {
+  async function readConversation(account: Account, mail: MailFull, started: number): Promise<{ parts: { id: string; mail: MailFull }[]; missing: number }> {
     const deadline = started + COPY_THREAD_MS
     const rows = (await within(threadOf(account, mail.id).catch(() => null), Math.max(0, deadline - Date.now()), () => null)) ?? [mail]
-    const parts = new Map<string, ThreadPart>([[mail.id, { mail, files }]])
+    const read = new Map<string, MailFull>([[mail.id, mail]])
     const queue = rows.filter((r) => r.id !== mail.id)
     const next = async () => {
       for (let r = queue.shift(); r; r = queue.shift()) {
         const left = deadline - Date.now()
         if (left <= 0) return
-        // Only the text is needed: read without keeping it, so the mails kept for the panel (and the
-        // copied mail's source, for its files) stay kept.
+        // Read without keeping it, so the mails kept for the panel (and the copied mail's source,
+        // for its files) stay kept.
         const kept = opened.get(key(account.id, r.id))?.mail
-        const m = kept ?? (await within(apiFor(account).get(r.id).then(({ raw: _raw, ...mail }) => mail as MailFull).catch(() => null), left, () => null))
-        if (!m) continue
-        const inline = pickFiles(m.files ?? [], m.html).inline
-        parts.set(r.id, { mail: m, files: (m.files ?? []).filter((_, i) => !inline.includes(i)).map((f) => f.name) })
+        const m = kept ?? (await within(apiFor(account).get(r.id).then(({ raw: _raw, ...full }) => full as MailFull).catch(() => null), left, () => null))
+        if (m) read.set(r.id, m)
       }
     }
     // Apple Mail and Zoho read one source at a time.
     const atOnce = account.provider === 'gmail' || account.provider === 'outlook' ? 3 : 1
     await Promise.all(Array.from({ length: Math.min(atOnce, queue.length) }, next))
-    const ordered = rows.flatMap((r) => (parts.has(r.id) ? [parts.get(r.id) as ThreadPart] : []))
-    return threadText(ordered.length ? ordered : [{ mail, files }], rows.length - ordered.length)
+    const parts = rows.flatMap((r) => (read.has(r.id) ? [{ id: r.id, mail: read.get(r.id) as MailFull }] : []))
+    return { parts: parts.length ? parts : [{ id: mail.id, mail }], missing: parts.length ? rows.length - parts.length : 0 }
   }
 
-  async function copyMail(accountId: string, id: string, started: number, stopped: () => boolean): Promise<{ files: number; skipped: number; textOnly: boolean }> {
+  async function copyMail(accountId: string, id: string, started: number, stopped: () => boolean, onlyText = false): Promise<{ files: number; skipped: number; textOnly: boolean }> {
     const account = await accountOf(accountId)
     const { mail } = await within(fullMail(account, id), ANSWER_MS, slowAnswer)
-    const listed = mail.files ?? []
-    const plan = pickFiles(listed, mail.html, { maxFiles: COPY_MAX_FILES, maxBytes: COPY_MAX_BYTES, perFile: FILE_MAX_BYTES })
-    const text = await conversationText(account, mail, listed.filter((_, i) => !plan.inline.includes(i)).map((f) => f.name), started)
-    const hasFiles = plan.take.length + plan.skipped.length > 0
+    const { parts, missing } = await readConversation(account, mail, started)
+    // Every message's attached files (not the pictures inside a body), each file once: a forward
+    // carries the same files again. The newest messages first, so their files fit the limits.
+    type Wanted = { mailId: string; index: number; name: string; size: number }
+    const names = new Map<string, string[]>()
+    const wanted: Wanted[] = []
+    const seen = new Set<string>()
+    for (const p of [...parts].reverse()) {
+      const files = p.mail.files ?? []
+      const inline = pickFiles(files, p.mail.html).inline
+      names.set(p.id, files.filter((_, i) => !inline.includes(i)).map((f) => f.name))
+      files.forEach((f, index) => {
+        if (inline.includes(index)) return
+        const same = `${f.name.toLowerCase()}\n${f.size}`
+        // Two files of one name are one only when the size says so too (a size of 0 is not known).
+        if (f.size > 0 && seen.has(same)) return
+        seen.add(same)
+        wanted.push({ mailId: p.id, index, name: f.name, size: f.size })
+      })
+    }
+    const text = threadText(parts.map((p) => ({ mail: p.mail, files: names.get(p.id) ?? [] })), missing)
+    const plan = pickFiles(wanted, null, { maxFiles: COPY_MAX_FILES, maxBytes: COPY_MAX_BYTES, perFile: COPY_MAX_BYTES })
+    const hasFiles = wanted.length > 0
     const dir = await copyDir()
-    if (!copiesFiles() || !plan.take.length) {
+    // "Copy text": the text alone, for a text field (with files, the clipboard's text is their names).
+    if (onlyText || !copiesFiles() || !plan.take.length) {
       if (stopped()) throw fail('cancelled', 'Copy stopped.')
       await copier(text, [], dir)
-      return { files: 0, skipped: copiesFiles() ? plan.skipped.length : 0, textOnly: hasFiles && !copiesFiles() }
+      return { files: 0, skipped: copiesFiles() && !onlyText ? plan.skipped.length : 0, textOnly: hasFiles && !onlyText && !copiesFiles() }
+    }
+    // Apple Mail and Zoho read a file out of the mail's whole source: one read per mail, not per file.
+    const sources = account.provider === 'applemail' || account.provider === 'zoho'
+    let held: { id: string; raw: unknown } | null = null
+    const sourceOf = async (mailId: string): Promise<unknown> => {
+      if (!sources || rawOf(account.id, mailId) !== undefined) return undefined
+      if (held?.id !== mailId) {
+        held = null
+        const raw = await apiFor(account).get(mailId).then((m) => m.raw).catch(() => undefined)
+        held = { id: mailId, raw }
+      }
+      return held.raw
     }
     // A few downloads at once; each one shared with the panel's own (mail.file).
     const deadline = started + COPY_FILES_MS
@@ -1682,20 +1724,30 @@ export default function activate(orca: OrcaWorkerApi): void {
       for (let i = queue.shift(); i !== undefined; i = queue.shift()) {
         const left = deadline - Date.now()
         if (left <= 0 || stopped()) return
-        const index = i
-        const f = await within(fileJob(account, id, index).catch(() => null), left, () => null)
+        const w = wanted[i]
+        const f = await within(
+          sourceOf(w.mailId).then((raw) => fileJob(account, w.mailId, w.index, COPY_MAX_BYTES, raw)).catch(() => null),
+          left,
+          () => null
+        )
         if (!f || bytes + f.size > COPY_MAX_BYTES) continue
         bytes += f.size
-        got.set(index, { name: fitName(listed[index]?.name || f.name), data: Buffer.from(f.base64, 'base64') })
+        got.set(i, { name: fitName(w.name || f.name), data: Buffer.from(f.base64, 'base64') })
       }
     }
     // Zoho and Apple Mail read each file out of the whole source: one at a time, to hold one copy.
     const atOnce = account.provider === 'gmail' || account.provider === 'outlook' ? COPY_AT_ONCE : 1
     await Promise.all(Array.from({ length: Math.min(atOnce, queue.length) }, next))
-    const files = plan.take.flatMap((i) => (got.has(i) ? [got.get(i) as ClipFile] : []))
+    // The last mail's source is not needed any more (it can be 100 MB and more).
+    held = null
+    // On the clipboard in the conversation's order (oldest message first).
+    const order = [...plan.take].sort((a, b) => parts.findIndex((p) => p.id === wanted[a].mailId) - parts.findIndex((p) => p.id === wanted[b].mailId) || wanted[a].index - wanted[b].index)
+    const files = order.flatMap((i) => (got.has(i) ? [got.get(i) as ClipFile] : []))
     if (stopped()) throw fail('cancelled', 'Copy stopped.')
     // The files could not be written (disk full, a name the disk refuses): the text still goes.
-    const done = await copier(text, files, dir).catch(async (e: Error) => {
+    // The text goes as a file too, named after the subject: pasted in Orca everything comes as files.
+    const textFile = `${(parts[parts.length - 1]?.mail.subject || 'mail').replace(/^\s*((re|fw|fwd|r|i|aw|wg|tr|rv|sv)\s*:\s*)+/i, '').slice(0, 120) || 'mail'}.txt`
+    const done = await copier(text, files, dir, { textFile }).catch(async (e: Error) => {
       // No clipboard at all: trying the text again would only fail again.
       if (!files.length || stopped() || (e as Fail).code === 'unavailable') throw e
       log(`copy: files not copied: ${e.message}`)

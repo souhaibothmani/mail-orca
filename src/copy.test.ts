@@ -37,7 +37,7 @@ test('copy date: weekday, day, month, year and the local time', () => {
   assert.equal(C.copyDate(0), '')
 })
 
-test('files to copy: inline pictures of the body left out; at most 20 files and 25 MB', () => {
+test('files to copy: inline pictures of the body left out; at most 20 files and 100 MB', () => {
   const html = '<p>Hi</p><img src="cid:logo@acme">'
   const files = [
     { name: 'logo.png', size: 10, cid: 'logo@acme' },

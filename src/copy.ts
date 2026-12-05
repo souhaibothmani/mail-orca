@@ -5,7 +5,7 @@ import type { MailFull, Person } from './protocol'
 
 /** The files copied with a mail: at most this many, and this many bytes together. */
 export const COPY_MAX_FILES = 20
-export const COPY_MAX_BYTES = 25 * 1024 * 1024
+export const COPY_MAX_BYTES = 100 * 1024 * 1024
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
