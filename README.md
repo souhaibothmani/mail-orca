@@ -103,6 +103,7 @@ brings Orca to the front with that mail open (several new mails: that mailbox's 
 alerter, Orca shows its own notification ("Mail" as the title, sender · subject over the first
 words), and the panel opens the mail if you come
 back to it within a minute. Nothing in Orca is changed; updates work as before.
+Pick the sound (or none) in Orca's **Settings**, under the plugin: **Notification sound**. Without alerter the sound is the one macOS gives Orca.
 
 **Links** ask where to open: **Open in Orca** (Orca's own browser, through Orca's `orca` command line: on a Mac Orca installs it in /usr/local/bin from its Settings; on Linux the desktop app's own copy is used) or **Open in your browser**; tick **Always** to stop asking, Alt (Option) + click to choose again. Without the `orca` command, links open in your browser with a short note.
 

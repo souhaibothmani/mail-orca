@@ -22,8 +22,14 @@ test('alerter: the app, who and where, the text, icon and group; a click is told
     '--json',
     '--subtitle=Ruben Van Dam · #knowledge-foundation',
     '--app-icon=/plugins/slack/assets/notify.png',
-    '--group=slack-orca:C1'
+    '--group=slack-orca:C1',
+    '--sound=default'
   ])
+  // The sound a person picked in Settings, or none at all.
+  assert.ok(N.alerterArgs({ title: 'T', body: 'B', target: {} }, null, 'mail-orca', 'Mail', 'Glass').includes('--sound=Glass'))
+  assert.ok(!N.alerterArgs({ title: 'T', body: 'B', target: {} }, null, 'mail-orca', 'Mail', 'none').some((a) => a.startsWith('--sound')))
+  assert.equal(N.soundOf({ settings: { notificationSound: 'Hero' } }), 'Hero')
+  assert.equal(N.soundOf({ settings: { notificationSound: 'nope' } }), 'default')
   // An empty title falls back to the plugin, an empty text to a space (alerter needs one).
   const bare = N.alerterArgs({ title: '', body: '', target: {} }, null, 'mail-orca', '')
   assert.deepEqual(bare.slice(0, 2), ['--title=mail-orca', '--message= '])
@@ -42,7 +48,7 @@ test("without alerter: Orca's notification, and the target waits once for a pane
   const shown: { title: string; body?: string }[] = []
   const notifier = N.createNotifier(
     {
-      host: { call: async (_m, params) => void shown.push(params) },
+      host: { call: async (m: string, params: object) => void (m === 'notifications.show' && shown.push(params as { title: string; body?: string })) },
       panels: { post: () => undefined },
       log: () => undefined
     },
@@ -83,7 +89,8 @@ function host() {
     posts,
     logs,
     api: {
-      host: { call: async (_m: 'notifications.show', p: { title: string; body?: string }) => void shown.push(p) },
+      // Only notifications count; `settings.get` (the sound) answers nothing, as with no setting.
+      host: { call: async (m: string, p: object) => void (m === 'notifications.show' && shown.push(p as { title: string; body?: string })) },
       panels: { post: (_e: 'notify.open', p: { target: N.Target }) => void posts.push(p) },
       log: (m: string) => void logs.push(m)
     }

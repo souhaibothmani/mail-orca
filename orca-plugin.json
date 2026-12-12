@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mail-orca",
   "name": "Mail",
-  "version": "0.18.0",
+  "version": "0.18.1",
   "description": "Gmail, Outlook, Zoho Mail and Apple Mail in the Orca sidebar: all inboxes in one list or one at a time; read, archive, reply, draft.",
   "engines": {
     "orca": ">=1.4.274"
@@ -29,6 +29,51 @@
         "text": "",
         "tooltip": "Unread mail in the mailboxes with the bell on"
       }
+    ],
+    "settings": [
+      {
+        "key": "notificationSound",
+        "title": "Notification sound",
+        "description": "Played with each notification. Needs alerter on a Mac (see the set-up). Hear the sounds in System Settings > Sound > Alert sound.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "none",
+          "Basso",
+          "Blow",
+          "Bottle",
+          "Frog",
+          "Funk",
+          "Glass",
+          "Hero",
+          "Morse",
+          "Ping",
+          "Pop",
+          "Purr",
+          "Sosumi",
+          "Submarine",
+          "Tink"
+        ],
+        "enumLabels": [
+          "Mac default",
+          "No sound",
+          "Basso",
+          "Blow",
+          "Bottle",
+          "Frog",
+          "Funk",
+          "Glass",
+          "Hero",
+          "Morse",
+          "Ping",
+          "Pop",
+          "Purr",
+          "Sosumi",
+          "Submarine",
+          "Tink"
+        ]
+      }
     ]
   },
   "capabilities": [
@@ -40,6 +85,9 @@
     },
     {
       "kind": "notifications:show"
+    },
+    {
+      "kind": "settings:own"
     }
   ]
 }
