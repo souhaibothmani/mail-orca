@@ -64,3 +64,45 @@ test('search: every word in sender, subject or first words, accents ignored; res
   const b = row('outlook:b', 'y', 200)
   assert.deepEqual(L.searchResults([a], [b, a]).map((r: MailSummary) => r.id), ['y', 'x'])
 })
+
+test('To read: a mark goes on top once, unread, with its row kept', () => {
+  const a = row('gmail:a', 'g1', 300)
+  let list = L.markToRead([], a, 10)
+  list = L.markToRead(list, row('outlook:b', 'o1', 200), 20)
+  list = L.markToRead(list, a, 30)
+  assert.deepEqual(list.map((e: MailSummary) => e.id), ['g1', 'o1'])
+  assert.equal(list[0].unread, true)
+  assert.equal(list[0].subject, 'g1')
+  assert.equal(list[0].at, 30)
+  assert.deepEqual(L.unmarkToRead(list, a).map((e: MailSummary) => e.id), ['o1'])
+  const many = Array.from({ length: L.TO_READ_MAX + 5 }, (_, i) => row('gmail:a', `x${i}`, i))
+  assert.equal(many.reduce((l: unknown[], m) => L.markToRead(l, m), []).length, L.TO_READ_MAX)
+})
+
+test('To read: opening a mail clears its mark and its conversation, not other mailboxes', () => {
+  const t1 = { ...row('gmail:a', 'g1', 300), threadId: 'T' }
+  const t2 = { ...row('gmail:a', 'g2', 400), threadId: 'T' }
+  const other = { ...row('outlook:b', 'g1', 100), threadId: 'T' }
+  const list = [t1, other, row('gmail:a', 'g3', 50)].reduce((l: unknown[], m) => L.markToRead(l, m), [])
+  assert.deepEqual(L.openedToRead(list, t2).map((e: MailSummary) => `${e.accountId}/${e.id}`), ['gmail:a/g3', 'outlook:b/g1'])
+  assert.deepEqual(L.openedToRead(list, { accountId: 'gmail:a', id: 'g3', threadId: '' }).length, 2)
+})
+
+test('To read: a stored list is checked; only connected mailboxes, of the view', () => {
+  const back = L.toReadBack([
+    { accountId: 'gmail:a', id: 'g1', subject: 7, at: 5, unread: false },
+    { accountId: 'gmail:a', id: 'g1' },
+    { id: 'x' },
+    null,
+    { accountId: 'gone:c', id: 'c1' },
+    { accountId: 'outlook:b', id: 'o1', from: { name: 'Nora Vale', email: 'nora@acme.test' } }
+  ])
+  assert.deepEqual(back.map((e: MailSummary) => e.id), ['g1', 'c1', 'o1'])
+  assert.equal(back[0].subject, '')
+  assert.equal(back[0].unread, false)
+  assert.equal(back[0].threadId, 'g1')
+  assert.deepEqual(L.toReadBack('nope'), [])
+  const ids = ['gmail:a', 'outlook:b']
+  assert.deepEqual(L.toReadOf(back, L.ALL, ids).map((e: MailSummary) => e.id), ['g1', 'o1'])
+  assert.deepEqual(L.toReadOf(back, 'outlook:b', ids).map((e: MailSummary) => e.id), ['o1'])
+})

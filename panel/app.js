@@ -23,7 +23,13 @@ import {
   senderName,
   sizeLabel,
   unreadOf,
-  validView
+  validView,
+  markToRead,
+  openedToRead,
+  toReadBack,
+  toReadKey,
+  toReadOf,
+  unmarkToRead
 } from './logic.js'
 
 const orca = window.orca
@@ -54,6 +60,7 @@ const ICONS = {
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
   clip: '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
+  bookmark: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   copyText: '<rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12v-1h6v1"/><path d="M11 17h2"/><path d="M12 11v6"/>',
   bell: '<path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
@@ -146,7 +153,11 @@ const S = {
   mailFromSent: false,
   /** The Sent folders as last read ({ boxes, loadedAt }), and whether a read is on its way. */
   sent: null,
-  sentLoading: false
+  sentLoading: false,
+  /** "To read": mails put aside to read later (logic.js toReadEntry), newest mark first. */
+  toRead: [],
+  /** The To read section is folded. */
+  toReadFolded: false
 }
 
 // ---------- what is kept when Orca closes the panel (keep.js) ----------
@@ -161,6 +172,8 @@ const WHERE_KEY = 'mail.where'
 const COMPOSE_KEY = 'mail.compose'
 /** Sends still on their way after the worker answered (S.sends), text only: { [sendId]: { ...compose, draft, at, told } } */
 const SENDS_KEY = 'mail.sends'
+/** The To read list and whether its section is folded: { items, folded }. */
+const TOREAD_KEY = 'mail.toread'
 /** A kept send older than this is not waited for any more. */
 const SEND_KEPT_MS = 10 * 60_000
 const TEXT_MAX = 20_000
@@ -216,6 +229,10 @@ function sendsNow() {
   return entries.length ? Object.fromEntries(entries) : undefined
 }
 
+function toReadNow() {
+  return S.toRead.length || S.toReadFolded ? { items: S.toRead, folded: S.toReadFolded } : undefined
+}
+
 /** What was last handed to keep(), per part: an unchanged part is not written again. */
 let keptJson = {}
 /** No write before the kept state is read back: it would overwrite it. */
@@ -226,7 +243,8 @@ function keepNow() {
   for (const [part, value] of [
     [WHERE_KEY, whereNow()],
     [COMPOSE_KEY, composeNow()],
-    [SENDS_KEY, sendsNow()]
+    [SENDS_KEY, sendsNow()],
+    [TOREAD_KEY, toReadNow()]
   ]) {
     const json = JSON.stringify(value) ?? ''
     if (keptJson[part] === json) continue
@@ -275,6 +293,9 @@ function restoreKept() {
   if (typeof view === 'string' && view) S.view = view
   // After loadState (a late restore): a kept mailbox that is gone is not the view.
   if (S.state) S.view = validView(S.view, accounts())
+  const tr = kept(TOREAD_KEY)
+  S.toRead = toReadBack(tr?.items)
+  S.toReadFolded = !!tr?.folded
   const w = kept(WHERE_KEY) ?? {}
   const c = kept(COMPOSE_KEY)
   const m = w.mail && typeof w.mail.accountId === 'string' && typeof w.mail.id === 'string' ? w.mail : null
@@ -313,8 +334,15 @@ function restoreKept() {
     S.mailLoading = true
     restoredMail = S.mail
   }
-  keptJson = { [WHERE_KEY]: JSON.stringify(whereNow()), [COMPOSE_KEY]: JSON.stringify(composeNow()) ?? '', [SENDS_KEY]: JSON.stringify(sendsNow()) ?? '' }
+  keptJson = {
+    [WHERE_KEY]: JSON.stringify(whereNow()),
+    [COMPOSE_KEY]: JSON.stringify(composeNow()) ?? '',
+    [SENDS_KEY]: JSON.stringify(sendsNow()) ?? '',
+    [TOREAD_KEY]: JSON.stringify(tr) ?? ''
+  }
   restored = true
+  // Marks of mailboxes removed meanwhile go (written by the next render).
+  if (S.state) pruneToRead()
   // Expired sends leave the storage too.
   const read = kept(SENDS_KEY)
   if (read && typeof read === 'object' && Object.keys(read).some((id) => !sends[id])) keepPart(SENDS_KEY, sendsNow())
@@ -332,7 +360,7 @@ function mergeLate() {
   if (!restored) return
   const view = held.get(VIEW_KEY)
   const moved =
-    held.has(WHERE_KEY) || held.has(COMPOSE_KEY) || held.has(SENDS_KEY) || S.screen !== 'inbox' || !!S.compose || !!S.mail || Object.keys(S.sends).length > 0
+    held.has(WHERE_KEY) || held.has(COMPOSE_KEY) || held.has(SENDS_KEY) || held.has(TOREAD_KEY) || S.screen !== 'inbox' || !!S.compose || !!S.mail || Object.keys(S.sends).length > 0
   if (!moved) {
     merged = true
     restoreKept()
@@ -352,6 +380,12 @@ function mergeLate() {
     if (typeof stored === 'string' && stored) S.view = stored
     if (S.state) S.view = validView(S.view, accounts())
   }
+  // The stored marks join the ones made here; a mark taken away here stays away.
+  const stored = toReadBack(kept(TOREAD_KEY)?.items).filter((e) => !toReadDropped.has(toReadKey(e)))
+  const here = new Set(S.toRead.map(toReadKey))
+  S.toRead = toReadBack([...S.toRead, ...stored.filter((e) => !here.has(toReadKey(e)))].sort((a, b) => b.at - a.at))
+  if (!held.has(TOREAD_KEY)) S.toReadFolded = !!kept(TOREAD_KEY)?.folded
+  if (S.state) pruneToRead()
   const said = []
   const sends = keptSends()
   for (const id of Object.keys(sends)) if (S.sends[id]) delete sends[id]
@@ -373,6 +407,7 @@ function mergeLate() {
   held.set(WHERE_KEY, whereNow())
   held.set(COMPOSE_KEY, now)
   held.set(SENDS_KEY, sendsNow())
+  held.set(TOREAD_KEY, toReadNow())
   for (const [part, value] of held) {
     if (part !== VIEW_KEY) keptJson[part] = JSON.stringify(value) ?? ''
     keep(part, value)
@@ -512,6 +547,7 @@ async function loadState() {
   if (!answer) return
   S.state = answer
   S.view = validView(S.view, answer.accounts)
+  pruneToRead()
   render()
 }
 
@@ -563,6 +599,7 @@ const alive = (el) =>
 
 /** A change the worker announced (or this panel made): rows and counts follow at once. */
 function applyChange({ accountId, id, archived, unread }) {
+  toReadChange({ accountId, id, archived, unread })
   // Rows the search found on the server follow too: gone when archived, read state as it is now.
   if (S.search?.remote.length) {
     S.search.remote = archived
@@ -592,6 +629,14 @@ function applyChange({ accountId, id, archived, unread }) {
   render()
 }
 
+/** A To read mail follows its read state; one archived (or gone) leaves the list. */
+function toReadChange({ accountId, id, archived, unread }) {
+  const k = toReadKey({ accountId, id })
+  if (!S.toRead.some((e) => toReadKey(e) === k)) return
+  if (archived) setToRead(S.toRead.filter((e) => toReadKey(e) !== k))
+  else if (unread !== undefined) S.toRead = S.toRead.map((e) => (toReadKey(e) === k ? { ...e, unread } : e))
+}
+
 async function archive(mail) {
   applyChange({ accountId: mail.accountId, id: mail.id, archived: true })
   const ok = await run(() => request('mail.archive', { accountId: mail.accountId, id: mail.id }))
@@ -604,6 +649,37 @@ async function setRead(mail, read) {
   applyChange({ accountId: mail.accountId, id: mail.id, unread: !read })
   const ok = await run(() => request('mail.setRead', { accountId: mail.accountId, id: mail.id, read }))
   if (!ok) void load(false, true, true)
+}
+
+// ---------- To read ----------
+
+/** Marks taken away in this frame: a late stored copy (mergeLate) does not bring them back. */
+const toReadDropped = new Set()
+function setToRead(list) {
+  const now = new Set(list.map(toReadKey))
+  for (const e of S.toRead) if (!now.has(toReadKey(e))) toReadDropped.add(toReadKey(e))
+  for (const k of now) toReadDropped.delete(k)
+  S.toRead = list
+}
+
+/** Marks of mailboxes no longer connected go. Only with the mailboxes known (S.state). */
+function pruneToRead() {
+  if (!S.state) return
+  const ids = new Set(accounts().map((a) => a.id))
+  if (S.toRead.some((e) => !ids.has(e.accountId))) setToRead(S.toRead.filter((e) => ids.has(e.accountId)))
+}
+
+/** Puts a mail in To read, and makes it unread in its mailbox too (the phone shows it). */
+async function markToReadNow(m) {
+  setToRead(markToRead(S.toRead, m))
+  notify('In To read')
+  if (!m.unread) await setRead(m, false)
+}
+
+/** Takes a mail out of To read; the mailbox keeps its read state. */
+function unmarkToReadNow(m) {
+  setToRead(unmarkToRead(S.toRead, m))
+  render()
 }
 
 /** A mail's body too big for one answer, joined from its pieces; null when a piece went missing. */
@@ -630,7 +706,11 @@ async function openRequest(ref, still = () => S.mail?.id === ref.id) {
   }
 }
 
-async function openMail(row, fromSent = false) {
+/** `quietGone`: a mail that is no longer there goes back to the list without an error (To read rows). */
+async function openMail(row, fromSent = false, quietGone = false) {
+  // Opening it is reading it: its To read mark (and its conversation's) goes.
+  if (!fromSent) setToRead(openedToRead(S.toRead, row))
+  const errorBefore = S.error
   // Opened lately: shown at once from its kept body; the worker is still asked (it marks it read).
   const had = bodies.get(mailKey(row))
   S.mail = had ? { ...had.mail, unread: false } : { ...row, to: [], cc: [], replyTo: [], html: null, text: null, files: [] }
@@ -650,11 +730,14 @@ async function openMail(row, fromSent = false) {
   if (answer) {
     S.mail = answer.mail
     if (fromSent) S.mail = { ...S.mail, unread: false }
+    // Its real conversation (a notification only knew the mail). Not after a mark made in the open mail.
+    else if (S.screen === 'mail') setToRead(openedToRead(S.toRead, answer.mail))
     const kept = bodies.get(mailKey(row))
     if (!kept) S.bodyEl = buildBody(answer.mail)
     keepBody(answer.mail, kept ? kept.el : S.bodyEl)
   } else if (lastCode === 'conflict') {
     bodies.delete(mailKey(row))
+    if (quietGone) S.error = errorBefore
     go('inbox')
     return
   }
@@ -1386,20 +1469,22 @@ function switcher() {
   )
 }
 
-function mailRow(m, sent = false) {
+/** `toRead`: a row of the To read section (its bookmark, always shown, takes it out). */
+function mailRow(m, sent = false, toRead = false) {
   const all = S.view === ALL
+  const open = () => openMail(m, sent, toRead)
   return h(
     'div',
     {
-      class: `mail${m.unread && !sent ? ' unread' : ''}`,
-      key: `m-${m.accountId}-${m.id}`,
+      class: `mail${m.unread && !sent ? ' unread' : ''}${toRead ? ' to-read' : ''}`,
+      key: `${toRead ? 't' : 'm'}-${m.accountId}-${m.id}`,
       role: 'button',
       tabindex: '0',
-      onclick: () => openMail(m, sent),
+      onclick: open,
       onkeydown: (e) => {
         if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) {
           e.preventDefault()
-          openMail(m, sent)
+          open()
         }
       }
     },
@@ -1423,9 +1508,11 @@ function mailRow(m, sent = false) {
       'div',
       { class: `acts${copying.has(mailKey(m)) ? ' busy' : ''}` },
       copyButton(m, 'row'),
+      sent || toRead ? null : iconButton('bookmark', 'Mark to read', () => markToReadNow(m)),
       sent ? null : iconButton(m.unread ? 'read' : 'unread', m.unread ? 'Mark as read' : 'Mark as unread', () => setRead(m, m.unread)),
       sent ? null : iconButton('archive', 'Archive', () => archive(m))
-    )
+    ),
+    toRead ? iconButton('bookmark', 'Take out of To read', () => unmarkToReadNow(m), { cls: 'to-read-pin' }) : null
   )
 }
 
@@ -1594,17 +1681,22 @@ function inboxScreen() {
         h('button', { class: 'btn ghost', onclick: () => go('accounts') }, 'Mailboxes')
       )
     )
-  const mails = mailsOf(S.data, S.view)
+  // Mails in To read leave their place in the list while they are marked.
+  const marks = toReadOf(S.toRead, S.view, accounts().map((a) => a.id))
+  const marked = new Set(marks.map(toReadKey))
+  const all = mailsOf(S.data, S.view)
+  const mails = all.filter((m) => !marked.has(toReadKey(m)))
   const more = boxes.some((b) => b.next)
   return page([
     bar,
     banners(),
     problems,
+    toReadSection(marks, all),
     !S.data
       ? [h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' }), h('div', { class: 'skeleton' })]
       : mails.length === 0
-        ? h('div', { class: 'empty' }, 'Inbox zero. Nothing here.')
-        : mails.map((m) => mailRow(m)),
+        ? h('div', { class: 'empty' }, marks.length ? 'Nothing else in the inbox.' : 'Inbox zero. Nothing here.')
+        : [marks.length ? h('div', { class: 'section-head plain' }, h('span', { class: 'label' }, 'Inbox')) : null, mails.map((m) => mailRow(m))],
     S.data && more
       ? h(
           'button',
@@ -1613,6 +1705,35 @@ function inboxScreen() {
         )
       : null
   ])
+}
+
+/**
+ * The To read section on top of the inbox, as Slack's Favourites: a header that folds, then the
+ * marked mails (their loaded row when there is one, else the row kept with the mark).
+ */
+function toReadSection(marks, rows) {
+  if (!marks.length) return null
+  const live = new Map(rows.map((m) => [toReadKey(m), m]))
+  const folded = S.toReadFolded
+  return [
+    h(
+      'button',
+      {
+        class: `section-head${folded ? ' folded' : ''}`,
+        key: 'to-read-head',
+        'aria-expanded': String(!folded),
+        onclick: () => {
+          S.toReadFolded = !folded
+          render()
+        }
+      },
+      icon('chevron', 'chev'),
+      icon('bookmark', 'mark'),
+      h('span', { class: 'label' }, 'To read'),
+      h('span', { class: 'count' }, String(marks.length))
+    ),
+    folded ? null : marks.map((e) => mailRow(live.get(toReadKey(e)) ?? e, false, true))
+  ]
 }
 
 /** The Sent folders of the mailboxes shown: who each mail went to, newest first. */
@@ -1670,6 +1791,10 @@ function mailScreen() {
     S.mailFromSent
       ? null
       : [
+          iconButton('bookmark', 'Mark to read: keep it in To read, unread', async () => {
+            go('inbox')
+            await markToReadNow(m)
+          }, { disabled: S.mailLoading }),
           iconButton('unread', 'Mark as unread', async () => {
             await setRead(m, false)
             go('inbox')

@@ -1582,3 +1582,62 @@ h2.sec .num,
   flex: none;
   margin-left: 0;
 }
+
+/* ---------- To read: mails put aside, on top of the inbox (as Slack's Favourites) ---------- */
+
+.section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.section-head svg {
+  width: 14px;
+  height: 14px;
+}
+
+.section-head .chev {
+  transition: transform 0.15s;
+}
+
+.section-head.folded .chev {
+  transform: rotate(-90deg);
+}
+
+.section-head .count {
+  margin-left: auto;
+  font-weight: 500;
+}
+
+.section-head.plain {
+  padding-top: 12px;
+}
+
+.section-head + .mail::before {
+  display: none;
+}
+
+.mail.to-read .text {
+  padding-right: 28px;
+}
+
+.mail .to-read-pin {
+  position: absolute;
+  top: 8px;
+  right: 6px;
+  color: #f5a524;
+}
+
+.mail .to-read-pin svg {
+  fill: currentColor;
+}
+
+.mail .to-read-pin:hover:not(:disabled) {
+  color: #f5a524;
+}

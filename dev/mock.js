@@ -54,6 +54,8 @@ const PIC = (() => {
   return c.toDataURL('image/png').split(',')[1]
 })()
 const handlers = {}
+/** toread-check: the mock's mailboxes and inbox, to change them as a worker would. */
+window.__mock = { state, data }
 window.__sent = []
 /** keep-check: a worker event, as Orca posts it to the panel. */
 window.__emit = (e, payload) => (handlers[e] || []).forEach((fn) => fn(payload))
@@ -86,7 +88,7 @@ const answers = {
     return { mail: full(row) }
   },
   'mail.archive': () => ({ ok: true }),
-  'mail.setRead': () => ({ ok: true }),
+  'mail.setRead': (r) => (((window.__reads ||= []).push(r)), { ok: true }),
   'mail.replyTo': (r) => ({ to: 'Nora Vale <nora@acme.test>', cc: '', subject: 'Re: Q1 plan: numbers for Thursday' }),
   'mail.send': (p) => {
     window.__sent.push(p)

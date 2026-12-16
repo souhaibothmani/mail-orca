@@ -171,3 +171,75 @@ export function searchResults(local, remote) {
   }
   return out.sort((a, b) => b.date - a.date)
 }
+
+// ---------- "To read": mails put aside to read later ----------
+// Kept by the panel (keep.js), with enough of each mail to draw its row when it is not loaded.
+
+/** At most this many: the oldest marks go first. */
+export const TO_READ_MAX = 200
+const clip = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '')
+
+/** @param {{ accountId: string, id: string }} m */
+export const toReadKey = (m) => `${m.accountId}\n${m.id}`
+
+/**
+ * A mail as kept in the list: its row, unread (marking it makes it unread in the mailbox too).
+ * @param {MailSummary} m
+ */
+export function toReadEntry(m, at = Date.now()) {
+  return {
+    accountId: m.accountId,
+    id: m.id,
+    threadId: typeof m.threadId === 'string' && m.threadId ? m.threadId : m.id,
+    from: { name: clip(m.from?.name, 200), email: clip(m.from?.email, 200) },
+    subject: clip(m.subject, 500),
+    snippet: clip(m.snippet, 300),
+    date: typeof m.date === 'number' ? m.date : 0,
+    attachments: !!m.attachments,
+    unread: true,
+    at
+  }
+}
+
+/** The list with this mail on top (once). */
+export function markToRead(list, m, at = Date.now()) {
+  const k = toReadKey(m)
+  return [toReadEntry(m, at), ...list.filter((e) => toReadKey(e) !== k)].slice(0, TO_READ_MAX)
+}
+
+/** The list without this mail. */
+export function unmarkToRead(list, m) {
+  const k = toReadKey(m)
+  return list.filter((e) => toReadKey(e) !== k)
+}
+
+/** Opening a mail clears its mark, and the mark of the other mails of its conversation. */
+export function openedToRead(list, m) {
+  const thread = typeof m.threadId === 'string' && m.threadId ? m.threadId : null
+  return list.filter((e) => !(e.accountId === m.accountId && (e.id === m.id || (thread !== null && e.threadId === thread))))
+}
+
+/** The kept list as read back from storage: only well-formed entries, newest mark first. */
+export function toReadBack(value) {
+  if (!Array.isArray(value)) return []
+  const seen = new Set()
+  const out = []
+  for (const e of value) {
+    if (!e || typeof e.accountId !== 'string' || typeof e.id !== 'string' || !e.accountId || !e.id) continue
+    const k = toReadKey(e)
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push({ ...toReadEntry(e, typeof e.at === 'number' ? e.at : 0), unread: e.unread !== false })
+  }
+  return out.slice(0, TO_READ_MAX)
+}
+
+/**
+ * The marks of the mailboxes shown (`view`: all, or one), newest mark first; a mailbox no longer
+ * connected has none.
+ * @param {string[]} accountIds the connected mailboxes
+ */
+export function toReadOf(list, view, accountIds) {
+  const ids = new Set(accountIds)
+  return list.filter((e) => ids.has(e.accountId) && (view === ALL || e.accountId === view))
+}

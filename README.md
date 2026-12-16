@@ -6,6 +6,7 @@ Gmail, Outlook and Zoho Mail in Orca's right sidebar. Every inbox in one list, o
    mailbox with its unread count, and **Manage mailboxes**. Rows are newest first; in All inboxes a
    coloured dot tells the mailboxes apart. Hover a row to mark it read or unread, or to archive it.
    **Load older mail** goes further back. The pencil starts a new mail.
+   **To read**: the bookmark (on a row, or on an open mail) puts a mail aside in a section on top of the inbox and makes it unread in the mailbox too; opening it, or its bookmark there, takes it out.
 2. **Mail**: sender, To, Cc, date, the mailbox it is in, then the mail. **Reply**, **Reply all**,
    mark as unread, archive. Opening a mail marks it read, here and in Gmail or Outlook. Links open in
    your browser. Images always show: the worker downloads web images and reads the ones
