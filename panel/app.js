@@ -365,6 +365,8 @@ function mergeLate() {
   if (!moved) {
     merged = true
     restoreKept()
+    // Archived before the stored marks came in (nothing else changed): its mark stays away.
+    if (toReadDropped.size) setToRead(S.toRead.filter((e) => !toReadDropped.has(toReadKey(e))))
     // A view chosen here wins over the stored one.
     if (view !== undefined) {
       S.view = view

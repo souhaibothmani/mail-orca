@@ -136,6 +136,17 @@ check(JSON.stringify(await marked()) === '["Q1 plan: numbers for Thursday"]', 'r
 await reload()
 check(JSON.stringify(await marked()) === '["Q1 plan: numbers for Thursday"]', 'removed mailbox mark back after reload')
 
+// 10. Slow storage: a mail archived before the stored marks come in does not come back with them.
+await p.evaluate(() => sessionStorage.setItem('mock.keptDelay', '3500'))
+await p.reload()
+await p.waitForSelector('.mail')
+check((await marked()).length === 0, 'marks shown before the slow storage answered')
+await p.evaluate(() => window.__emit('mail.changed', { accountId: 'gmail:sam.rivers@example.com', id: 'g1', archived: true }))
+await p.waitForTimeout(4500)
+check((await marked()).length === 0, 'archived mark came back with the late storage: ' + (await marked()))
+await reload()
+check((await marked()).length === 0, 'archived mark back after reload')
+
 check(errors.length === 0, 'page errors: ' + errors.join(' | '))
 console.log(`${checks - failed}/${checks} checks passed`)
 await b.close()
