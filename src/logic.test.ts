@@ -106,3 +106,16 @@ test('To read: a stored list is checked; only connected mailboxes, of the view',
   assert.deepEqual(L.toReadOf(back, L.ALL, ids).map((e: MailSummary) => e.id), ['g1', 'o1'])
   assert.deepEqual(L.toReadOf(back, 'outlook:b', ids).map((e: MailSummary) => e.id), ['o1'])
 })
+
+test('To read: a late stored list joins the marks made here; a mark taken away stays away', () => {
+  const here = L.markToRead([], row('gmail:a', 'new', 1), 50)
+  const stored = [
+    { ...L.toReadEntry(row('gmail:a', 'old', 1), 40) },
+    { ...L.toReadEntry(row('gmail:a', 'gone', 1), 60) },
+    { ...L.toReadEntry(row('gmail:a', 'new', 1), 10), subject: 'stale' }
+  ]
+  const out = L.toReadMerged(here, stored, new Set([L.toReadKey({ accountId: 'gmail:a', id: 'gone' })]))
+  assert.deepEqual(out.map((e: MailSummary) => e.id), ['new', 'old'])
+  assert.equal(out[0].subject, 'new')
+  assert.deepEqual(L.toReadMerged([], undefined, new Set()), [])
+})

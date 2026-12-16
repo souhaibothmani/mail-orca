@@ -29,6 +29,7 @@ import {
   toReadBack,
   toReadKey,
   toReadOf,
+  toReadMerged,
   unmarkToRead
 } from './logic.js'
 
@@ -381,10 +382,8 @@ function mergeLate() {
     if (S.state) S.view = validView(S.view, accounts())
   }
   // The stored marks join the ones made here; a mark taken away here stays away.
-  const stored = toReadBack(kept(TOREAD_KEY)?.items).filter((e) => !toReadDropped.has(toReadKey(e)))
-  const here = new Set(S.toRead.map(toReadKey))
-  S.toRead = toReadBack([...S.toRead, ...stored.filter((e) => !here.has(toReadKey(e)))].sort((a, b) => b.at - a.at))
-  if (!held.has(TOREAD_KEY)) S.toReadFolded = !!kept(TOREAD_KEY)?.folded
+  S.toRead = toReadMerged(S.toRead, kept(TOREAD_KEY)?.items, toReadDropped)
+  if (!foldedHere) S.toReadFolded = !!kept(TOREAD_KEY)?.folded
   if (S.state) pruneToRead()
   const said = []
   const sends = keptSends()
@@ -632,6 +631,8 @@ function applyChange({ accountId, id, archived, unread }) {
 /** A To read mail follows its read state; one archived (or gone) leaves the list. */
 function toReadChange({ accountId, id, archived, unread }) {
   const k = toReadKey({ accountId, id })
+  // Archived before the stored marks came in: its stored mark must not come back.
+  if (archived && !merged) toReadDropped.add(k)
   if (!S.toRead.some((e) => toReadKey(e) === k)) return
   if (archived) setToRead(S.toRead.filter((e) => toReadKey(e) !== k))
   else if (unread !== undefined) S.toRead = S.toRead.map((e) => (toReadKey(e) === k ? { ...e, unread } : e))
@@ -655,6 +656,8 @@ async function setRead(mail, read) {
 
 /** Marks taken away in this frame: a late stored copy (mergeLate) does not bring them back. */
 const toReadDropped = new Set()
+/** The To read section was folded or unfolded in this frame: a late stored fold does not win. */
+let foldedHere = false
 function setToRead(list) {
   const now = new Set(list.map(toReadKey))
   for (const e of S.toRead) if (!now.has(toReadKey(e))) toReadDropped.add(toReadKey(e))
@@ -709,7 +712,11 @@ async function openRequest(ref, still = () => S.mail?.id === ref.id) {
 /** `quietGone`: a mail that is no longer there goes back to the list without an error (To read rows). */
 async function openMail(row, fromSent = false, quietGone = false) {
   // Opening it is reading it: its To read mark (and its conversation's) goes.
-  if (!fromSent) setToRead(openedToRead(S.toRead, row))
+  if (!fromSent) {
+    setToRead(openedToRead(S.toRead, row))
+    // Opened before the stored marks came in: its stored mark must not come back.
+    if (!merged) toReadDropped.add(toReadKey(row))
+  }
   const errorBefore = S.error
   // Opened lately: shown at once from its kept body; the worker is still asked (it marks it read).
   const had = bodies.get(mailKey(row))
@@ -1724,6 +1731,7 @@ function toReadSection(marks, rows) {
         'aria-expanded': String(!folded),
         onclick: () => {
           S.toReadFolded = !folded
+          foldedHere = true
           render()
         }
       },

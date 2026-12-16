@@ -176,7 +176,7 @@ export function searchResults(local, remote) {
 // Kept by the panel (keep.js), with enough of each mail to draw its row when it is not loaded.
 
 /** At most this many: the oldest marks go first. */
-export const TO_READ_MAX = 200
+export const TO_READ_MAX = 100
 const clip = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '')
 
 /** @param {{ accountId: string, id: string }} m */
@@ -193,7 +193,7 @@ export function toReadEntry(m, at = Date.now()) {
     threadId: typeof m.threadId === 'string' && m.threadId ? m.threadId : m.id,
     from: { name: clip(m.from?.name, 200), email: clip(m.from?.email, 200) },
     subject: clip(m.subject, 500),
-    snippet: clip(m.snippet, 300),
+    snippet: clip(m.snippet, 160),
     date: typeof m.date === 'number' ? m.date : 0,
     attachments: !!m.attachments,
     unread: true,
@@ -232,6 +232,16 @@ export function toReadBack(value) {
     out.push({ ...toReadEntry(e, typeof e.at === 'number' ? e.at : 0), unread: e.unread !== false })
   }
   return out.slice(0, TO_READ_MAX)
+}
+
+/**
+ * A stored list that came in late, joined with the one made meanwhile: the marks made here win, a
+ * mark taken away here (`dropped`, keys) stays away; newest mark first.
+ */
+export function toReadMerged(here, stored, dropped) {
+  const mine = new Set(here.map(toReadKey))
+  const back = toReadBack(stored).filter((e) => !dropped.has(toReadKey(e)) && !mine.has(toReadKey(e)))
+  return toReadBack([...here, ...back].sort((a, b) => b.at - a.at))
 }
 
 /**
