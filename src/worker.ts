@@ -7,7 +7,7 @@ import { idClaims, exchange, fail, codeFrom, listen, makeFlow, refresh as refres
 import type { Flow, Listener, OAuthApp, OAuthProvider, Tokens } from './oauth'
 import { formatPerson, replyRecipients, replySubject, splitRecipients } from './mime'
 import { MAX_IMAGE_BYTES, fetchImage, sniff, toDataUrl } from './images'
-import { createNotifier, openInOrca } from './notify'
+import { createNotifier, focusedWorktree, openInOrca } from './notify'
 import type { NotifierOptions } from './notify'
 import { remember, score, suggest } from './people'
 import type { Index } from './people'
@@ -1760,7 +1760,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   orca.panels.handle('link.orca', async ({ url }) => {
-    await openInOrca(String(url ?? ''))
+    await openInOrca(String(url ?? ''), undefined, await focusedWorktree(() => orca.host.call('workspace.readContext')))
     return { ok: true as const }
   })
 
