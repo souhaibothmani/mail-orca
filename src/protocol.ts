@@ -94,6 +94,8 @@ declare module 'orca' {
     'accounts.changed': { at: number }
     /** A reload landed; panels ask `inbox.load` for it (a post is capped at 256 KiB). */
     'inbox.reloaded': { loadedAt: number }
+    /** A "Load older mail" page joined the rows after its answer gave up: panels take the whole copy. */
+    'inbox.grew': { accountId: string }
     /** A message left the inbox (archived) or changed (read state) here or in another panel. */
     'mail.changed': { accountId: string; id: string; archived?: boolean; unread?: boolean }
     /** An archive or read change that answered before it finished failed later: undo it in the rows. */
@@ -202,6 +204,8 @@ export type InboxBox = {
   error: string | null
   /** When older pages were last loaded ("Load older mail"); they stay 10 min after it. */
   moreAt?: number | null
+  /** No more older rows fit in one answer: the panel points to search for older mail. */
+  full?: boolean
 }
 
 export type InboxData = { boxes: InboxBox[]; loadedAt: number }

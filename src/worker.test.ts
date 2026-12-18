@@ -1481,6 +1481,77 @@ test('older mail: only the mailbox that grew comes back, its kept rows are not r
   await worker.deactivate()
 })
 
+test('older mail: no cap at 200 rows; when the rows fill an answer, "full" and no more reads', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  const add = (n: number, subject: (i: number) => string) => {
+    for (let i = 0; i < n; i++)
+      api.gmail.push({ id: `old${api.gmail.length}`, threadId: `ot${api.gmail.length}`, labelIds: ['INBOX'], snippet: 's', internalDate: String(900 - api.gmail.length), from: 'old@o.io', subject: subject(i) })
+  }
+  // 230 small rows, then big ones: the answer fills up before the mailbox ends.
+  add(230, (i) => `Old ${i}`)
+  add(200, () => 'B'.repeat(4000))
+  api.paged.on = true
+  await worker.request('inbox.load', { fresh: true })
+  const id = 'gmail:me@gmail.com'
+  let box: any
+  for (let i = 0; i < 500; i++) {
+    box = (await worker.request('inbox.more', { accountId: id })).boxes[0]
+    if (!box.next || box.full) break
+  }
+  assert.equal(box.full, true)
+  assert.ok(box.mails.length > 232, 'every page joins the rows, past 200')
+  assert.ok(box.next, 'more mail is still there')
+  assert.ok(box.mails.length < 432)
+  const before = api.calls.length
+  const again = (await worker.request('inbox.more', { accountId: id })).boxes[0]
+  assert.equal(again.full, true)
+  assert.equal(api.calls.length, before, 'a full mailbox reads nothing')
+  const load = await worker.request('inbox.load', {})
+  assert.ok(Buffer.from(JSON.stringify(load)).length < 1024 * 1024, 'the inbox still fits in one answer')
+  await worker.deactivate()
+})
+
+test('older mail, slow server: the answer gives up, a second ask joins the same read, the page joins and the panels hear it', async () => {
+  const { api, worker } = await ready()
+  await worker.request('inbox.load', { fresh: true })
+  api.paged.on = true
+  await worker.request('inbox.load', { fresh: true })
+  main.useTimings({ settle: 50, answer: 50, reload: 22_000, send: 20_000, search: 15_000 })
+  const real = globalThis.fetch
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (/labelIds=INBOX&maxResults=\d+&pageToken=1/.test(String(input))) await new Promise((r) => setTimeout(r, 200))
+    return real(input, init)
+  }) as typeof fetch
+  try {
+    const id = 'gmail:me@gmail.com'
+    const pages = () => api.calls.filter((c) => c.url.includes('pageToken=1')).length
+    await assert.rejects(worker.request('inbox.more', { accountId: id }), /slow/)
+    await assert.rejects(worker.request('inbox.more', { accountId: id }), /slow/)
+    await new Promise((r) => setTimeout(r, 300))
+    assert.equal(pages(), 1, 'the second ask read nothing again')
+    assert.ok(worker.posts.some((p) => p.event === 'inbox.grew' && (p.payload as { accountId: string }).accountId === id))
+    const load = await worker.request('inbox.load', {})
+    assert.deepEqual(load.boxes.find((b) => b.accountId === id)?.mails.map((m) => m.id), ['g1', 'g2'])
+  } finally {
+    globalThis.fetch = real
+    main.useTimings(null)
+  }
+  await worker.deactivate()
+})
+
+test('Apple Mail list: a row with no preview yet is not passed as known, so it gets one', async () => {
+  const { appleMail } = await import('./applemail')
+  let known: unknown = null
+  const api = appleMail('applemail:me@x.io', 'Me', { name: 'Me', email: 'me@x.io' }, async (_script, input) => {
+    known = (input as { known: string[] }).known
+    return { mails: [], next: null, unread: 0 }
+  })
+  const row = (id: string, snippet: string) => ({ accountId: 'applemail:me@x.io', id, threadId: id, from: { name: '', email: '' }, subject: 's', snippet, date: 1, unread: false, attachments: false })
+  await api.list(null, new Map([['1', row('1', 'text')], ['2', row('2', '')]]))
+  assert.deepEqual(known, ['1'])
+})
+
 test('Sent: each mailbox’s Sent folder with who it went to; kept a minute; read again after a send', async () => {
   const { api, worker } = await ready()
   const first = await worker.request('sent.load', {})

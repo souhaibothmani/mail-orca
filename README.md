@@ -5,7 +5,9 @@ Gmail, Outlook and Zoho Mail in Orca's right sidebar. Every inbox in one list, o
 1. **Inbox**: the name on top (**All inboxes**, or a mailbox) opens the switcher: All inboxes, each
    mailbox with its unread count, and **Manage mailboxes**. Rows are newest first; in All inboxes a
    coloured dot tells the mailboxes apart. Hover a row to mark it read or unread, or to archive it.
-   **Load older mail** goes further back. The pencil starts a new mail.
+   **Load older mail** goes further back, every mailbox at once, until the rows of all mailboxes
+   reach about 640 KB (some hundreds of mails); then the button offers **Search** for older mail.
+   The pencil starts a new mail.
    **To read**: the bookmark (on a row, or on an open mail) puts a mail aside in a section on top of the inbox and makes it unread in the mailbox too; opening it, or its bookmark there, takes it out.
 2. **Mail**: sender, To, Cc, date, the mailbox it is in, then the mail. **Reply**, **Reply all**,
    mark as unread, archive. Opening a mail marks it read, here and in Gmail or Outlook. Links open in
@@ -80,7 +82,7 @@ stop typing, each mailbox's own search adds what it finds in every folder, older
 included (Gmail's words like `from:`, `subject:` or `has:attachment` work too; Outlook leaves out
 Deleted Items and Junk, as Gmail leaves out Trash and Spam; Zoho Mail looks for every word anywhere
 in the mail, and its own `sender:`, `subject:`, `has:attachment` work too; Apple Mail searches its Inbox, every
-word in the subject or the sender, one search at a time). Up to 25 per mailbox, newest first. Enter opens the newest, Esc
+word in the subject or the sender, one search at a time). Up to 25 per mailbox, newest first; each mailbox's finds show as soon as it answers. Enter opens the newest, Esc
 closes the search; Back from a mail keeps it. A mailbox that does not answer within 20 s is named
 under the search box, the others still show. If Orca keeps Cmd+F for itself, use **/** or the
 magnifier.
@@ -110,7 +112,7 @@ Pick the sound (or none) in Orca's **Settings**, under the plugin: **Notificatio
 
 ## What is kept between starts
 
-The inbox rows (up to 200 per mailbox, no bodies) are kept in the plugin's storage, so the panel
+The inbox rows (no bodies) are kept in the plugin's storage, so the panel
 shows them at once. When they are older than 30 s, the worker reloads every mailbox in the
 background and the panel takes the new rows when they land. While the panel is shown it asks every
 minute; reloads start at most once every 55 s, and after a failure wait 1, 2, then 5 minutes. A

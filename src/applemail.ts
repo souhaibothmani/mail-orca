@@ -12,6 +12,8 @@ import type { MailFull, MailSummary, Person } from './protocol'
 export type Runner = (script: string, input: unknown, timeoutMs?: number) => Promise<unknown>
 
 const PAGE_SIZE = 25
+/** A list script reads mails' text for their preview this long; later rows show no preview. */
+const SNIPPET_MS = 4_000
 /** One script may take this long (a big Inbox); the worker answers the panel earlier anyway. */
 const READ_MS = 45_000
 /** A Sent list script is stopped after this: the worker stops waiting for it at 22 s anyway. */
@@ -89,12 +91,14 @@ export const SCRIPTS = {
   const order = ids.map((id, i) => [id, dates[i] ? dates[i].getTime() : 0, reads[i]]).sort((x, y) => y[1] - x[1])
   const page = order.slice(input.offset, input.offset + input.size)
   const known = new Set(input.known)
+  // A mail's text is the slow read (Mail may fetch it from the server): only for SNIPPET_MS.
+  const until = Date.now() + ${SNIPPET_MS}
   const mails = page.map(([id, at, read]) => {
     const key = (sent ? 's:' : '') + String(id)
     if (known.has(key)) return { id: key, at: at, read: read, subject: null, sender: null, snippet: null }
     const m = b.messages.byId(id)
     let snippet = ''
-    try { snippet = (m.content() || '').replace(/\\s+/g, ' ').trim().slice(0, 200) } catch (e) {}
+    if (Date.now() < until) try { snippet = (m.content() || '').replace(/\\s+/g, ' ').trim().slice(0, 200) } catch (e) {}
     let to = null
     if (sent) {
       try {
@@ -318,7 +322,8 @@ export function appleMail(accountId: string, account: string, me: Person, runner
       const asked = call<{ mails: Row[]; next: string | null; unread: number }>(SCRIPTS.list, {
         offset,
         size: PAGE_SIZE,
-        known: [...known.keys()]
+        // A row with no preview yet (its text took too long) is read again, so it gets one.
+        known: [...known].filter(([, m]) => m.snippet).map(([id]) => id)
       })
       listing = asked
       const page = await asked

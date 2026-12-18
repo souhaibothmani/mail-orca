@@ -905,11 +905,16 @@ async function loadMoreSent() {
   S.loadingMore = true
   render()
   try {
-    for (const b of S.sent.boxes.filter((x) => x.next && (S.view === ALL || x.accountId === S.view))) {
-      const answer = await run(() => request('sent.more', { accountId: b.accountId }))
-      const box = answer?.boxes[0]
-      if (box && S.sent) S.sent = { ...S.sent, boxes: S.sent.boxes.map((x) => (x.accountId === answer.only ? box : x)) }
-    }
+    // Every mailbox at once: a slow one does not hold up the others; each shows when it lands.
+    const boxes = S.sent.boxes.filter((x) => x.next && !x.full && (S.view === ALL || x.accountId === S.view))
+    await Promise.all(
+      boxes.map(async (b) => {
+        const answer = await run(() => request('sent.more', { accountId: b.accountId }))
+        const box = answer?.boxes[0]
+        if (box && S.sent) S.sent = { ...S.sent, boxes: S.sent.boxes.map((x) => (x.accountId === answer.only ? box : x)) }
+        render()
+      })
+    )
   } finally {
     S.loadingMore = false
     render()
@@ -927,22 +932,34 @@ function toLabel(m) {
 async function loadMore() {
   if (S.loadingMore || !S.data) return
   S.loadingMore = true
+  render()
   try {
-    const boxes = S.data.boxes.filter((b) => b.next && (S.view === ALL || b.accountId === S.view))
-    for (const b of boxes) {
-      const answer = await run(() => request('inbox.more', { accountId: b.accountId }))
-      if (!answer) continue
-      // Only that mailbox came: it takes its place in our copy.
-      if (answer.only && S.data) {
-        const box = answer.boxes[0]
-        const has = S.data.boxes.some((x) => x.accountId === answer.only)
-        S.data = { ...S.data, boxes: has ? S.data.boxes.map((x) => (x.accountId === answer.only ? box : x)) : [...S.data.boxes, box] }
-      } else S.data = answer
-    }
+    // Every mailbox at once: a slow one does not hold up the others; each shows when it lands.
+    const boxes = S.data.boxes.filter((b) => b.next && !b.full && (S.view === ALL || b.accountId === S.view))
+    await Promise.all(
+      boxes.map(async (b) => {
+        const answer = await run(() => request('inbox.more', { accountId: b.accountId }))
+        if (!answer) return
+        // Only that mailbox came: it takes its place in our copy.
+        if (answer.only && S.data) {
+          const box = answer.boxes[0]
+          const has = S.data.boxes.some((x) => x.accountId === answer.only)
+          S.data = { ...S.data, boxes: has ? S.data.boxes.map((x) => (x.accountId === answer.only ? box : x)) : [...S.data.boxes, box] }
+        } else S.data = answer
+        render()
+      })
+    )
   } finally {
     S.loadingMore = false
     render()
   }
+}
+
+/** Under the list: "Load older mail", or, when no more rows fit, a way to search for older mail. */
+function moreButton(boxes, key, label, onclick) {
+  if (boxes.some((b) => b.next && !b.full)) return h('button', { class: 'more', key, disabled: S.loadingMore, onclick }, S.loadingMore ? 'Loading…' : label)
+  if (boxes.some((b) => b.next)) return h('button', { class: 'more', key: `${key}-search`, onclick: openSearch }, 'Search to find older mail')
+  return null
 }
 
 // ---------- compose ----------
@@ -1572,22 +1589,37 @@ function searchFor(q) {
     return
   }
   sr.loading = true
+  sr.remote = []
+  sr.failed = []
   render()
   searchTimer = setTimeout(() => {
-    request('mail.search', { query: q.trim(), view: S.view })
-      .then((a) => {
-        if (seq !== searchSeq || S.search !== sr) return
-        sr.remote = a.results
-        sr.failed = a.failed
-      })
-      .catch((e) => {
-        if (seq === searchSeq && S.search === sr) sr.failed = [e?.message || 'the search failed']
-      })
-      .finally(() => {
-        if (seq !== searchSeq || S.search !== sr) return
-        sr.loading = false
-        render()
-      })
+    // One ask per mailbox, all at once: each mailbox's finds show when they land, so a slow one
+    // (Apple Mail) does not hold up the others.
+    const ids = accounts()
+      .map((a) => a.id)
+      .filter((id) => S.view === ALL || id === S.view)
+    let waiting = ids.length
+    if (!waiting) {
+      sr.loading = false
+      render()
+      return
+    }
+    for (const id of ids) {
+      request('mail.search', { query: q.trim(), view: id })
+        .then((a) => {
+          if (seq !== searchSeq || S.search !== sr) return
+          sr.remote = [...sr.remote, ...a.results]
+          sr.failed = [...sr.failed, ...a.failed]
+        })
+        .catch((e) => {
+          if (seq === searchSeq && S.search === sr) sr.failed = [...sr.failed, accountOf(id)?.email ?? e?.message ?? 'the search failed']
+        })
+        .finally(() => {
+          if (seq !== searchSeq || S.search !== sr) return
+          if (--waiting === 0) sr.loading = false
+          render()
+        })
+    }
   }, 400)
 }
 
@@ -1695,7 +1727,6 @@ function inboxScreen() {
   const marked = new Set(marks.map(toReadKey))
   const all = mailsOf(S.data, S.view)
   const mails = all.filter((m) => !marked.has(toReadKey(m)))
-  const more = boxes.some((b) => b.next)
   return page([
     bar,
     banners(),
@@ -1706,13 +1737,7 @@ function inboxScreen() {
       : mails.length === 0
         ? h('div', { class: 'empty' }, marks.length ? 'Nothing else in the inbox.' : 'Inbox zero. Nothing here.')
         : [marks.length ? h('div', { class: 'section-head plain' }, h('span', { class: 'label' }, 'Inbox')) : null, mails.map((m) => mailRow(m))],
-    S.data && more
-      ? h(
-          'button',
-          { class: 'more', key: 'more', disabled: S.loadingMore, onclick: loadMore },
-          S.loadingMore ? 'Loading…' : 'Load older mail'
-        )
-      : null
+    S.data ? moreButton(boxes, 'more', 'Load older mail', loadMore) : null
   ])
 }
 
@@ -1763,9 +1788,7 @@ function sentList(bar) {
       : mails.length === 0
         ? h('div', { class: 'empty' }, S.sentLoading ? 'Loading sent mail…' : 'No sent mail here.')
         : mails.map((m) => mailRow(m, true)),
-    S.sent && boxes.some((b) => b.next)
-      ? h('button', { class: 'more', key: 'more-sent', disabled: S.loadingMore, onclick: loadMoreSent }, S.loadingMore ? 'Loading…' : 'Load older sent mail')
-      : null
+    S.sent ? moreButton(boxes, 'more-sent', 'Load older sent mail', loadMoreSent) : null
   ])
 }
 
@@ -2838,6 +2861,13 @@ orca.plugin.on('inbox.reloaded', ({ loadedAt }) => {
   // would make the worker reload every mailbox behind the clock's partial reloads.
   if (document.visibilityState !== 'visible') return
   if (S.data?.loadedAt !== loadedAt) void load(false, true)
+})
+orca.plugin.on('inbox.grew', () => {
+  // The older page came after its answer gave up: the whole copy, as loadedAt did not change.
+  if (document.visibilityState !== 'visible') return
+  // Its "server is slow" note is out of date now; another error stays.
+  if (/server is slow/i.test(S.error ?? '')) S.error = null
+  void load(false, true, true)
 })
 orca.plugin.on('mail.changed', (change) => applyChange(change))
 // An archive or read change that answered early failed later: say so, and take the worker's rows.

@@ -90,8 +90,15 @@ const CACHE_MS = 30_000
 const BACKGROUND_MS = 55_000
 /** After a failed background reload, wait 1, 2, then 5 min. */
 const BACKOFF_MS = [60_000, 120_000, 300_000]
-/** Mails kept per mailbox, so the kept copy stays small (a panel answer is capped at 1 MiB). */
-const KEPT_PER_BOX = 200
+/**
+ * The rows of all mailboxes together stay under this, kept and in one answer (a panel answer is
+ * capped at 1 MiB): "Load older mail" stops there (`full`), and search finds older mail.
+ */
+const ROWS_BYTES = 640 * 1024
+/** Past this a page that came does not join the rows: answers stay well under 1 MiB. */
+const ROWS_MAX_BYTES = 900 * 1024
+/** The size of the rows as they go to the panel. */
+const rowsBytes = (boxes: InboxBox[]) => Buffer.from(JSON.stringify(boxes)).length
 /** How long rows from "Load older mail" stay after a reload. */
 const OLDER_KEPT_MS = 10 * 60_000
 /** The kept inbox is written at most this often. */
@@ -759,7 +766,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       const next = older.length ? (before?.next ?? null) : page.next
       return {
         accountId: account.id,
-        mails: [...page.mails, ...older].slice(0, KEPT_PER_BOX),
+        // Older rows fit before; only the few new ones of this page come on top.
+        mails: [...page.mails, ...older],
         unread,
         next,
         error: null,
@@ -982,7 +990,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   /** The copy the panel already has (same `loadedAt`) is not sent again: a short "unchanged" instead. */
   const answerInbox = (data: InboxData, since: number | undefined) =>
-    since !== undefined && since === data.loadedAt && data.loadedAt !== 0 ? { boxes: [], loadedAt: data.loadedAt, unchanged: true as const } : data
+    since !== undefined && since === data.loadedAt && data.loadedAt !== 0 ? { boxes: [], loadedAt: data.loadedAt, unchanged: true as const } : withFull(data)
+  /** When no more rows fit, the boxes with older mail say so, and the panel offers search. */
+  const withFull = (data: InboxData): InboxData =>
+    rowsBytes(data.boxes) > ROWS_BYTES ? { ...data, boxes: data.boxes.map((b) => (b.next ? { ...b, full: true } : b)) } : data
 
   orca.panels.handle('inbox.load', async ({ fresh, since }) => {
     await hydrate()
@@ -1035,48 +1046,98 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { boxes, loadedAt: Date.now() }
   })
 
+  /** "Load older sent mail" on its way, per mailbox: a second ask joins it, nothing is read twice. */
+  const sentMore = new Map<string, Promise<InboxData & { only: string }>>()
+
   orca.panels.handle('sent.more', async ({ accountId }) => {
+    const running = sentMore.get(accountId)
+    if (running) return within(running, ANSWER_MS, slowAnswer)
     const account = await accountOf(accountId)
     const kept = sentKept.get(accountId)
     // Already at its end: nothing more to read.
     if (kept && !kept.box.next) return { boxes: [kept.box], loadedAt: Date.now(), only: accountId }
+    const sentBoxes = () => [...sentKept.values()].map((k) => k.box)
+    // No more rows fit in the Sent answer: search finds older mail.
+    if (kept && rowsBytes(sentBoxes()) > ROWS_BYTES) return { boxes: [{ ...kept.box, full: true }], loadedAt: Date.now(), only: accountId }
+    // Another ask started meanwhile (two panels): join it.
+    const started = sentMore.get(accountId)
+    if (started) return within(started, ANSWER_MS, slowAnswer)
     const gen = sentGen.get(accountId) ?? 0
-    // Nothing kept (a send, a restart): the first page again, which the panel puts in place.
-    const page = await within(apiFor(account).listSent(kept ? kept.box.next : null), ANSWER_MS, slowAnswer)
-    const before = kept?.box.mails ?? []
-    const seen = new Set(before.map((m) => m.id))
-    const box: InboxBox = {
-      accountId,
-      mails: [...before, ...sentRows(page.mails).filter((m) => !seen.has(m.id))].slice(0, KEPT_PER_BOX),
-      unread: null,
-      next: page.next,
-      error: null
-    }
-    if ((sentGen.get(accountId) ?? 0) === gen) sentKept.set(accountId, { at: kept?.at ?? keptSince(accountId), box })
-    return { boxes: [box], loadedAt: Date.now(), only: accountId }
+    const work = (async () => {
+      // Nothing kept (a send, a restart): the first page again, which the panel puts in place.
+      const page = await apiFor(account).listSent(kept ? kept.box.next : null)
+      const before = kept?.box.mails ?? []
+      const seen = new Set(before.map((m) => m.id))
+      const box: InboxBox = {
+        accountId,
+        mails: [...before, ...sentRows(page.mails).filter((m) => !seen.has(m.id))],
+        unread: null,
+        next: page.next,
+        error: null
+      }
+      // Too big a page (huge subjects): it stays out, and search finds older mail.
+      if (kept && rowsBytes([...sentBoxes().filter((b) => b.accountId !== accountId), box]) > ROWS_MAX_BYTES) return { boxes: [{ ...kept.box, full: true }], loadedAt: Date.now(), only: accountId }
+      if ((sentGen.get(accountId) ?? 0) === gen) sentKept.set(accountId, { at: kept?.at ?? keptSince(accountId), box })
+      return { boxes: [box], loadedAt: Date.now(), only: accountId }
+    })()
+    sentMore.set(accountId, work)
+    work.then(
+      () => sentMore.get(accountId) === work && sentMore.delete(accountId),
+      () => sentMore.get(accountId) === work && sentMore.delete(accountId)
+    )
+    return within(work, ANSWER_MS, slowAnswer)
   })
 
   /** Only the one mailbox, when the panel can put it in its own copy (`only`); else the whole inbox. */
   const oneBox = (data: InboxData, box: InboxBox) => ({ boxes: [box], loadedAt: data.loadedAt, only: box.accountId })
 
+  /**
+   * "Load older mail" on its way, per mailbox: a second ask joins it, nothing is read twice.
+   * `late`: an answer gave up on it; when its page joins the rows, the panels hear `inbox.grew`.
+   */
+  const inboxMore = new Map<string, { work: Promise<InboxData & { only?: string }>; late: boolean }>()
+
   orca.panels.handle('inbox.more', async ({ accountId }) => {
+    const running = inboxMore.get(accountId)
+    const giveUp = (entry: { late: boolean }) => () => {
+      entry.late = true
+      return slowAnswer()
+    }
+    if (running) return within(running.work, ANSWER_MS, giveUp(running))
     await hydrate()
     const account = await accountOf(accountId)
     const box = inbox?.boxes.find((b) => b.accountId === accountId)
-    if (!inbox || !box?.next) return inbox ?? refreshInbox()
-    // The rows already kept are passed on: Gmail and Apple Mail skip what they already have.
-    const page = await apiFor(account).list(box.next, new Map(box.mails.map((m) => [m.id, m] as const)))
-    // Read the box again: a reload, an archive or a removal may have landed meanwhile.
-    const now = inbox?.boxes.find((b) => b.accountId === accountId)
-    if (!inbox || !now) return inbox ?? refreshInbox()
-    // A reload moved the box meanwhile: this page may not follow its rows any more.
-    if (now.next !== box.next) return oneBox(inbox, now)
-    const seen = new Set(now.mails.map((m) => m.id))
-    const mails: MailSummary[] = [...now.mails, ...page.mails.filter((m) => !seen.has(m.id))].slice(0, KEPT_PER_BOX)
-    const grown: InboxBox = { ...now, mails, next: page.next, moreAt: Date.now() }
-    inbox = { ...inbox, boxes: inbox.boxes.map((b) => (b.accountId === accountId ? grown : b)) }
-    void persist()
-    return oneBox(inbox, grown)
+    if (!inbox || !box?.next) return withFull(inbox ?? (await refreshInbox()))
+    // No more rows fit in one answer: search finds older mail.
+    if (rowsBytes(inbox.boxes) > ROWS_BYTES) return oneBox(inbox, { ...box, full: true })
+    // Another ask started meanwhile (two panels): join it.
+    const started = inboxMore.get(accountId)
+    if (started) return within(started.work, ANSWER_MS, giveUp(started))
+    const entry = { work: null as unknown as Promise<InboxData & { only?: string }>, late: false }
+    entry.work = (async () => {
+      // The rows already kept are passed on: Gmail and Apple Mail skip what they already have.
+      const page = await apiFor(account).list(box.next, new Map(box.mails.map((m) => [m.id, m] as const)))
+      // Read the box again: a reload, an archive or a removal may have landed meanwhile.
+      const now = inbox?.boxes.find((b) => b.accountId === accountId)
+      if (!inbox || !now) return inbox ?? refreshInbox()
+      // A reload moved the box meanwhile: this page may not follow its rows any more.
+      if (now.next !== box.next) return oneBox(inbox, now)
+      const seen = new Set(now.mails.map((m) => m.id))
+      const mails: MailSummary[] = [...now.mails, ...page.mails.filter((m) => !seen.has(m.id))]
+      const grown: InboxBox = { ...now, mails, next: page.next, moreAt: Date.now() }
+      const boxes = inbox.boxes.map((b) => (b.accountId === accountId ? grown : b))
+      // Too big a page (huge subjects): it stays out, and search finds older mail.
+      if (rowsBytes(boxes) > ROWS_MAX_BYTES) return oneBox(inbox, { ...now, full: true })
+      inbox = { ...inbox, boxes }
+      void persist()
+      // The panel stopped waiting: it takes the whole copy again.
+      if (entry.late) orca.panels.post('inbox.grew', { accountId })
+      return oneBox(inbox, grown)
+    })()
+    inboxMore.set(accountId, entry)
+    const done = () => inboxMore.get(accountId) === entry && inboxMore.delete(accountId)
+    entry.work.then(done, done)
+    return within(entry.work, ANSWER_MS, giveUp(entry))
   })
 
   /** A mail gone at the provider (moved or deleted elsewhere) leaves the rows too. */
